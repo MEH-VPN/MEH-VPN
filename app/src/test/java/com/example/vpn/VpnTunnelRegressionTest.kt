@@ -12,6 +12,8 @@ import com.example.data.VerifiedServerPoolStore
 import com.example.model.V2RayConfig
 import com.example.model.V2RayConfigParser
 import java.io.DataInputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.Base64
@@ -42,7 +44,7 @@ import org.robolectric.annotation.Config
  * 6. Manifest VPN service binding and native runtime class contracts (`LibXray`, `TProxyService`).
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class VpnTunnelRegressionTest {
 
   @Test
@@ -280,8 +282,19 @@ class VpnTunnelRegressionTest {
           "AsIs",
           routing.getString("domainStrategy"),
         )
+        val dnsServers = root.getJSONObject("dns").getJSONArray("servers")
+        val stringDnsServers =
+          (0 until dnsServers.length()).mapNotNull { i -> dnsServers.opt(i) as? String }
+        assertTrue(
+          "${cfg.remarks} must use DoH/TCP-only DNS servers (zero plain UDP)",
+          stringDnsServers.isNotEmpty() &&
+            stringDnsServers.all { it.startsWith("https://") || it.startsWith("tcp://") },
+        )
+        assertEquals("https://1.1.1.1/dns-query", stringDnsServers.first())
+
         val rules = routing.getJSONArray("rules")
         var hasQuicUdp443Block = false
+        var hasDot853Block = false
         var hasDnsPort53Rule = false
         var directBypassesMapDnsPool = false
         var sinkholeBlockIdx = -1
@@ -294,6 +307,9 @@ class VpnTunnelRegressionTest {
               r.optString("outboundTag") == "block"
           ) {
             hasQuicUdp443Block = true
+          }
+          if (r.optString("port") == "853" && r.optString("outboundTag") == "block") {
+            hasDot853Block = true
           }
           if (r.optString("port") == "53" && r.optString("outboundTag") == "dns-out") {
             hasDnsPort53Rule = true
@@ -317,6 +333,7 @@ class VpnTunnelRegressionTest {
           }
         }
         assertTrue("${cfg.remarks} must block QUIC UDP:443 for Instagram/Chrome/YouTube", hasQuicUdp443Block)
+        assertTrue("${cfg.remarks} must block port 853 (Android Private DNS / DoT) so OS falls back to port 53", hasDot853Block)
         assertTrue("${cfg.remarks} must redirect port 53 to dns-out", hasDnsPort53Rule)
         assertTrue(
           "${cfg.remarks} must block Iranian DNS sinkhole 10.10.34.0/24 BEFORE 10.0.0.0/8 direct rule",
@@ -579,15 +596,18 @@ class VpnTunnelRegressionTest {
     assertTrue(active.endpointKey in markedDead2)
     assertTrue(deadBackup.endpointKey in markedDead2)
 
-    // Verify SocialProbeReport distinguishes YouTube-only nodes from Instagram/Twitter-ready nodes.
-    val ytOnly = MehVpnService.SocialProbeReport(youtubeMs = 310L, instagramMs = null, twitterMs = null)
+    // Verify SocialProbeReport distinguishes YouTube-only nodes, DNS status, and full social nodes.
+    val ytOnly = MehVpnService.SocialProbeReport(youtubeMs = 310L, instagramMs = null, twitterMs = null, dnsMs = null)
     assertTrue(ytOnly.anyPassed)
     assertFalse("YouTube-only node must not be classified as socialPassed", ytOnly.socialPassed)
+    assertFalse("Node with null dnsMs must not be classified as dnsPassed", ytOnly.dnsPassed)
     assertEquals(310L, ytOnly.bestLatencyMs)
 
-    val fullSocial = MehVpnService.SocialProbeReport(youtubeMs = 380L, instagramMs = 420L, twitterMs = 490L)
+    val fullSocial = MehVpnService.SocialProbeReport(youtubeMs = 380L, instagramMs = 420L, twitterMs = 490L, dnsMs = 95L)
     assertTrue(fullSocial.anyPassed)
     assertTrue(fullSocial.socialPassed)
+    assertTrue(fullSocial.dnsPassed)
+    assertTrue(fullSocial.formatDiagnosticLog().contains("DNS ✓ 95ms"))
     assertTrue(fullSocial.formatDiagnosticLog().contains("اینستاگرام ✓ 420ms"))
     assertTrue(fullSocial.formatDiagnosticLog().contains("توییتر ✓ 490ms"))
   }
@@ -923,6 +943,136 @@ class VpnTunnelRegressionTest {
       VerifiedServerPoolStore.resetCachesIfAppUpdated(context, currentVersionCode = 101, installUpdateTimeMs = t2)
     )
     assertEquals(1, VerifiedServerPoolStore.getFastest(context).size)
+  }
+
+  @Test
+  fun socks5UdpDnsVerifier_parsesCnameAndARecord_acceptsPublicIp_andRejectsPoisonedIp() {
+    // 1. Unit-test DNS A query construction and CNAME + A response parsing
+    val txId = 0x2A7F
+    val query = MehVpnService.buildDnsAQueryPacket("i.instagram.com", txId)
+    assertTrue("DNS query must be well-formed", query.size > 20)
+    assertEquals(0x2A, query[0].toInt() and 0xFF)
+    assertEquals(0x7F, query[1].toInt() and 0xFF)
+
+    fun buildDnsReply(
+      id: Int,
+      ipBytes: ByteArray,
+      includeCnameFirst: Boolean = true,
+    ): ByteArray {
+      val q = MehVpnService.buildDnsAQueryPacket("i.instagram.com", id)
+      val out = java.io.ByteArrayOutputStream()
+      out.write((id ushr 8) and 0xFF)
+      out.write(id and 0xFF)
+      out.write(0x81) // QR=1, RD=1
+      out.write(0x80) // RA=1, RCODE=0
+      out.write(0x00)
+      out.write(0x01) // QDCOUNT=1
+      out.write(0x00)
+      out.write(if (includeCnameFirst) 0x02 else 0x01) // ANCOUNT
+      out.write(0x00)
+      out.write(0x00) // NSCOUNT=0
+      out.write(0x00)
+      out.write(0x00) // ARCOUNT=0
+      // Echo question section
+      out.write(q, 12, q.size - 12)
+      if (includeCnameFirst) {
+        // CNAME RR pointing back to offset 12 (0xC00C)
+        out.write(byteArrayOf(0xC0.toByte(), 0x0C, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 60, 0, 2, 0xC0.toByte(), 0x0C))
+      }
+      // A RR with compressed name pointer 0xC00C
+      out.write(byteArrayOf(0xC0.toByte(), 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4))
+      out.write(ipBytes)
+      return out.toByteArray()
+    }
+
+    val validResp = buildDnsReply(txId, byteArrayOf(157.toByte(), 240.toByte(), 22.toByte(), 174.toByte()))
+    assertEquals("157.240.22.174", MehVpnService.parseFirstIpv4FromDnsResponse(validResp, txId))
+    assertNull("Mismatched TXID must be rejected", MehVpnService.parseFirstIpv4FromDnsResponse(validResp, txId xor 1))
+
+    assertTrue(MehVpnService.isPublicNonPoisonedIpv4("157.240.22.174"))
+    assertFalse("Iranian poisoned 10.10.34.35 MUST be rejected", MehVpnService.isPublicNonPoisonedIpv4("10.10.34.35"))
+    assertFalse("RFC1918 192.168.1.1 must be rejected", MehVpnService.isPublicNonPoisonedIpv4("192.168.1.1"))
+    assertFalse("Loopback 127.0.0.1 must be rejected", MehVpnService.isPublicNonPoisonedIpv4("127.0.0.1"))
+    assertFalse("Fake-IP 198.18.0.5 must be rejected", MehVpnService.isPublicNonPoisonedIpv4("198.18.0.5"))
+
+    // 2. End-to-end loopback SOCKS5 UDP ASSOCIATE test (public IP passes, poisoned IP rejected)
+    fun runMockSocks5UdpDnsServer(replyIp: ByteArray): Long? {
+      DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { udpRelay ->
+        udpRelay.soTimeout = 3000
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { tcpServer ->
+          tcpServer.soTimeout = 3000
+          val tcpWorker =
+            thread(isDaemon = true) {
+              val client = try { tcpServer.accept() } catch (_: Exception) { return@thread }
+              try {
+                client.soTimeout = 2500
+                val inp = DataInputStream(client.getInputStream())
+                val out = client.getOutputStream()
+                assertEquals(0x05, inp.readUnsignedByte())
+                val nMethods = inp.readUnsignedByte()
+                inp.readFully(ByteArray(nMethods))
+                out.write(byteArrayOf(0x05, 0x00))
+                out.flush()
+
+                assertEquals(0x05, inp.readUnsignedByte())
+                assertEquals(0x03, inp.readUnsignedByte()) // UDP ASSOCIATE
+                inp.readUnsignedByte()
+                val atyp = inp.readUnsignedByte()
+                if (atyp == 0x01) inp.readFully(ByteArray(4))
+                inp.readUnsignedShort()
+
+                val p = udpRelay.localPort
+                out.write(
+                  byteArrayOf(
+                    0x05, 0x00, 0x00, 0x01,
+                    127, 0, 0, 1,
+                    ((p ushr 8) and 0xFF).toByte(), (p and 0xFF).toByte(),
+                  )
+                )
+                out.flush()
+                // Hold TCP control socket open until client closes it after UDP reply
+                try { inp.read() } catch (_: Exception) {}
+              } finally {
+                try { client.close() } catch (_: Exception) {}
+              }
+            }
+
+          val udpWorker =
+            thread(isDaemon = true) {
+              try {
+                val buf = ByteArray(1500)
+                val req = DatagramPacket(buf, buf.size)
+                udpRelay.receive(req)
+                val dnsOffset = 10
+                val incomingTxId = ((buf[dnsOffset].toInt() and 0xFF) shl 8) or (buf[dnsOffset + 1].toInt() and 0xFF)
+                val dnsReply = buildDnsReply(incomingTxId, replyIp, includeCnameFirst = true)
+                val wrapped = ByteArray(10 + dnsReply.size)
+                wrapped[3] = 0x01
+                System.arraycopy(buf, 4, wrapped, 4, 6) // echo 1.1.1.1:53
+                System.arraycopy(dnsReply, 0, wrapped, 10, dnsReply.size)
+                udpRelay.send(DatagramPacket(wrapped, wrapped.size, req.address, req.port))
+              } catch (_: Exception) {}
+            }
+
+          val latency =
+            MehVpnService.verifyDnsOverSocksUdp(
+              proxyPort = tcpServer.localPort,
+              domain = "i.instagram.com",
+              dnsServerIp = "1.1.1.1",
+              timeoutMs = 2000,
+            )
+          udpWorker.join(2000)
+          tcpWorker.join(2000)
+          return latency
+        }
+      }
+    }
+
+    val publicLatency = runMockSocks5UdpDnsServer(byteArrayOf(157.toByte(), 240.toByte(), 22.toByte(), 174.toByte()))
+    assertNotNull("Valid public DNS A-record over SOCKS5 UDP ASSOCIATE must pass", publicLatency)
+
+    val poisonedLatency = runMockSocks5UdpDnsServer(byteArrayOf(10, 10, 34, 35))
+    assertNull("Poisoned 10.10.34.35 DNS reply over SOCKS5 UDP ASSOCIATE MUST fail verification", poisonedLatency)
   }
 }
 

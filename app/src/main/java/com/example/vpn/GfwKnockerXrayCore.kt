@@ -548,9 +548,9 @@ object GfwKnockerXrayCore {
           "tag": "dns-internal",
           "queryStrategy": "UseIPv4",
           "servers": [
-            "1.1.1.1",
-            "8.8.8.8",
+            "https://1.1.1.1/dns-query",
             "tcp://1.1.1.1",
+            "https://8.8.8.8/dns-query",
             "tcp://8.8.8.8",
             {
               "address": "localhost",
@@ -624,6 +624,11 @@ object GfwKnockerXrayCore {
               "outboundTag": "proxy"
             },
             $dnsRedirectRule
+            {
+              "type": "field",
+              "port": "853",
+              "outboundTag": "block"
+            },
             {
               "type": "field",
               "network": "udp",

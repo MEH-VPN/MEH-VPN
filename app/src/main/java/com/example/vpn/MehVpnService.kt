@@ -24,8 +24,12 @@ import com.example.model.V2RayConfig
 import com.example.model.V2RayConfigParser
 import com.example.telemetry.MehTelemetry
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.io.File
 import java.io.InputStreamReader
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -293,8 +297,10 @@ class MehVpnService : VpnService() {
       var startedConfig: V2RayConfig? = null
       var verifiedPingMs: Long = initialPing
       var connectedReport: SocialProbeReport? = null
-      var youtubeOnlyFallback: Triple<V2RayConfig, Boolean, SocialProbeReport>? = null
+      var dnsYoutubeOnlyFallback: Triple<V2RayConfig, Boolean, SocialProbeReport>? = null
+      var tcpOnlyFallback: Triple<V2RayConfig, Boolean, SocialProbeReport>? = null
       var extraSocialSearchTries = 0
+      var extraDnsSearchTries = 0
       var lastError: String? = null
       for (idx in effectiveConfigs.indices) {
         val candidate = effectiveConfigs[idx]
@@ -311,11 +317,25 @@ class MehVpnService : VpnService() {
           )
         if (verifiedCfg != null && report != null && report.anyPassed) {
           val livePing = report.bestLatencyMs ?: initialPing
-          // Prefer a server that actually opens Instagram or X/Twitter over a YouTube-only node.
           val hasMoreCandidates = idx + 1 < effectiveConfigs.size
+          if (!report.dnsPassed && hasMoreCandidates && extraDnsSearchTries < 4) {
+            if (tcpOnlyFallback == null || (report.socialPassed && !tcpOnlyFallback.third.socialPassed)) {
+              tcpOnlyFallback = Triple(verifiedCfg, activeUseFragment, report)
+            }
+            extraDnsSearchTries++
+            emitRealtimeLog(
+              "این سرور در تست واقعی DNS پاسخ نداد؛ بررسی سرور بعدی...",
+              VpnLogLevel.SCAN,
+            )
+            stopNativeXray()
+            continue
+          }
+          // Prefer a server that passes both real DNS and Instagram/Twitter over a YouTube-only node.
           if (!report.socialPassed && hasMoreCandidates && extraSocialSearchTries < 2) {
-            if (youtubeOnlyFallback == null) {
-              youtubeOnlyFallback = Triple(verifiedCfg, activeUseFragment, report)
+            if (report.dnsPassed && dnsYoutubeOnlyFallback == null) {
+              dnsYoutubeOnlyFallback = Triple(verifiedCfg, activeUseFragment, report)
+            } else if (!report.dnsPassed && tcpOnlyFallback == null) {
+              tcpOnlyFallback = Triple(verifiedCfg, activeUseFragment, report)
             }
             extraSocialSearchTries++
             emitRealtimeLog(
@@ -341,8 +361,9 @@ class MehVpnService : VpnService() {
         VerifiedServerPoolStore.removeEndpoint(applicationContext, candidate.endpointKey)
       }
 
-      if (startedConfig == null && youtubeOnlyFallback != null) {
-        val (fallbackCfg, fallbackFrag, fallbackReport) = youtubeOnlyFallback
+      val bestFallback = dnsYoutubeOnlyFallback ?: tcpOnlyFallback
+      if (startedConfig == null && bestFallback != null) {
+        val (fallbackCfg, fallbackFrag, fallbackReport) = bestFallback
         val restoreErr =
           launchNativeXraySocksCore(
             config = fallbackCfg,
@@ -374,15 +395,16 @@ class MehVpnService : VpnService() {
         return
       }
 
-      // Establish IPv4-only Android TUN interface bridged by hev-socks5-tunnel using real DNS
-      // (1.1.1.1 & 8.8.8.8 routed through Xray `dns-out`, zero Fake-IP / mapdns).
+      // Establish IPv4-only Android TUN interface (/24 subnet matching Xray & Android 9+ routing)
+      // bridged by hev-socks5-tunnel using real DNS (1.1.1.1 & 8.8.8.8 routed through Xray
+      // `dns-out` -> DoH/TCP over proxy, zero Fake-IP / mapdns, port 853 DoT blocked).
       // IMPORTANT: Do NOT add an IPv6 address/route and do NOT call `allowFamily(AF_INET6)`!
       // Android automatically fails IPv6 fast (`ENETUNREACH`), preventing AAAA stalls & IPv6 leaks.
       val builder =
         Builder()
           .setSession("MEH • $effectiveName")
           .setMtu(TUN_MTU)
-          .addAddress(TUN_IPV4_ADDRESS, 30)
+          .addAddress(TUN_IPV4_ADDRESS, 24)
           .addRoute("0.0.0.0", 0)
           .addDnsServer(PRIMARY_DNS_ADDRESS)
           .addDnsServer(SECONDARY_DNS_ADDRESS)
@@ -1393,6 +1415,7 @@ class MehVpnService : VpnService() {
     val youtubeMs: Long?,
     val instagramMs: Long?,
     val twitterMs: Long?,
+    val dnsMs: Long? = null,
   ) {
     val anyPassed: Boolean
       get() = youtubeMs != null || instagramMs != null || twitterMs != null
@@ -1400,12 +1423,15 @@ class MehVpnService : VpnService() {
     val socialPassed: Boolean
       get() = instagramMs != null || twitterMs != null
 
+    val dnsPassed: Boolean
+      get() = dnsMs != null
+
     val bestLatencyMs: Long?
       get() = listOfNotNull(instagramMs, twitterMs, youtubeMs).minOrNull()
 
     fun formatDiagnosticLog(): String {
       fun fmt(ms: Long?): String = if (ms != null) "✓ ${ms}ms" else "✗"
-      return "تست مسیر زنده: اینستاگرام ${fmt(instagramMs)} • توییتر ${fmt(twitterMs)} • یوتیوب ${fmt(youtubeMs)}"
+      return "تست مسیر زنده: DNS ${fmt(dnsMs)} • اینستاگرام ${fmt(instagramMs)} • توییتر ${fmt(twitterMs)} • یوتیوب ${fmt(youtubeMs)}"
     }
   }
 
@@ -1459,19 +1485,20 @@ class MehVpnService : VpnService() {
     private const val HEARTBEAT_EVERY_N_TICKS = 24
 
     /**
-     * Probes YouTube, Instagram, and X/Twitter in parallel over the live Xray SOCKS5 inbound so
-     * initial connect prefers nodes where social apps actually respond (not just 0-byte YouTube
-     * 204) and emits clear per-service diagnostics.
+     * Probes YouTube, Instagram, X/Twitter, and real SOCKS5 UDP DNS resolution in parallel over
+     * the live Xray SOCKS5 inbound so initial connect verifies BOTH TCP censorship bypass AND
+     * non-poisoned DNS resolution through `dns-out` -> DoH/TCP over proxy.
      */
     internal fun probeSocialConnectivityOverSocks(
       proxyPort: Int,
       timeoutMs: Int = 4500,
     ): SocialProbeReport {
-      if (proxyPort <= 0) return SocialProbeReport(null, null, null)
+      if (proxyPort <= 0) return SocialProbeReport(null, null, null, null)
       val ytRef = AtomicReference<Long?>(null)
       val igRef = AtomicReference<Long?>(null)
       val xRef = AtomicReference<Long?>(null)
-      val latch = CountDownLatch(3)
+      val dnsRef = AtomicReference<Long?>(null)
+      val latch = CountDownLatch(4)
 
       thread(isDaemon = true, name = "socks-probe-yt") {
         try {
@@ -1518,16 +1545,277 @@ class MehVpnService : VpnService() {
           latch.countDown()
         }
       }
+      thread(isDaemon = true, name = "socks-probe-dns") {
+        try {
+          val dnsMs =
+            verifyDnsOverSocksUdp(
+              proxyPort = proxyPort,
+              domain = "i.instagram.com",
+              dnsServerIp = PRIMARY_DNS_ADDRESS,
+              timeoutMs = timeoutMs,
+            )
+              ?: verifyDnsOverSocksUdp(
+                proxyPort = proxyPort,
+                domain = "www.youtube.com",
+                dnsServerIp = SECONDARY_DNS_ADDRESS,
+                timeoutMs = timeoutMs.coerceAtMost(2500),
+              )
+          dnsRef.set(dnsMs)
+        } finally {
+          latch.countDown()
+        }
+      }
 
       try {
-        latch.await(timeoutMs.toLong() + 1_000L, TimeUnit.MILLISECONDS)
+        latch.await(timeoutMs.toLong() + 1_200L, TimeUnit.MILLISECONDS)
       } catch (_: InterruptedException) {}
 
       return SocialProbeReport(
         youtubeMs = ytRef.get(),
         instagramMs = igRef.get(),
         twitterMs = xRef.get(),
+        dnsMs = dnsRef.get(),
       )
+    }
+
+    /**
+     * Executes a real RFC 1928 SOCKS5 `UDP ASSOCIATE` DNS A-record query to [dnsServerIp]:53
+     * through Xray's `socks-in` -> `port:53 -> dns-out -> dns-internal (DoH/TCP) -> proxy` path
+     * and validates that the resolved IPv4 address is a real, non-poisoned public IP.
+     */
+    internal fun verifyDnsOverSocksUdp(
+      proxyPort: Int,
+      domain: String = "i.instagram.com",
+      dnsServerIp: String = PRIMARY_DNS_ADDRESS,
+      timeoutMs: Int = 4500,
+    ): Long? {
+      if (proxyPort <= 0) return null
+      val startedNs = System.nanoTime()
+      var tcpControl: Socket? = null
+      var udpSocket: DatagramSocket? = null
+      return try {
+        tcpControl = Socket()
+        tcpControl.soTimeout = timeoutMs
+        tcpControl.connect(InetSocketAddress("127.0.0.1", proxyPort), timeoutMs)
+        val tcpOut = tcpControl.getOutputStream()
+        val tcpIn = DataInputStream(tcpControl.getInputStream())
+
+        // 1. SOCKS5 greeting (NOAUTH)
+        tcpOut.write(byteArrayOf(0x05, 0x01, 0x00))
+        tcpOut.flush()
+        val ver = tcpIn.readUnsignedByte()
+        val method = tcpIn.readUnsignedByte()
+        if (ver != 0x05 || method != 0x00) return null
+
+        // 2. SOCKS5 UDP ASSOCIATE (CMD = 0x03)
+        tcpOut.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+        tcpOut.flush()
+        val repVer = tcpIn.readUnsignedByte()
+        val repStatus = tcpIn.readUnsignedByte()
+        tcpIn.readUnsignedByte() // RSV
+        val atyp = tcpIn.readUnsignedByte()
+        if (repVer != 0x05 || repStatus != 0x00) return null
+
+        val relayHost =
+          when (atyp) {
+            0x01 -> {
+              val addr = ByteArray(4)
+              tcpIn.readFully(addr)
+              InetAddress.getByAddress(addr).hostAddress.orEmpty()
+            }
+            0x04 -> {
+              val addr = ByteArray(16)
+              tcpIn.readFully(addr)
+              InetAddress.getByAddress(addr).hostAddress.orEmpty()
+            }
+            0x03 -> {
+              val len = tcpIn.readUnsignedByte()
+              val hostBytes = ByteArray(len)
+              tcpIn.readFully(hostBytes)
+              String(hostBytes, Charsets.US_ASCII)
+            }
+            else -> return null
+          }
+        val relayPort = tcpIn.readUnsignedShort()
+        if (relayPort !in 1..65535) return null
+        val effectiveRelayHost =
+          if (relayHost.isBlank() || relayHost == "0.0.0.0" || relayHost == "::" || relayHost == "0:0:0:0:0:0:0:0") {
+            "127.0.0.1"
+          } else {
+            relayHost
+          }
+
+        // 3. Build DNS A query wrapped in RFC 1928 SOCKS5 UDP request header
+        val txId = ((System.nanoTime() xor domain.hashCode().toLong()) and 0xFFFFL).toInt().let {
+          if (it == 0) 0x4D45 else it
+        }
+        val dnsQuery = buildDnsAQueryPacket(domain, txId)
+        val dnsIpBytes = InetAddress.getByName(dnsServerIp).address
+        if (dnsIpBytes.size != 4) return null
+
+        val socksUdpPacket = ByteArray(10 + dnsQuery.size)
+        socksUdpPacket[0] = 0x00 // RSV
+        socksUdpPacket[1] = 0x00 // RSV
+        socksUdpPacket[2] = 0x00 // FRAG
+        socksUdpPacket[3] = 0x01 // ATYP = IPv4
+        System.arraycopy(dnsIpBytes, 0, socksUdpPacket, 4, 4)
+        socksUdpPacket[8] = 0x00 // Port 53 high byte
+        socksUdpPacket[9] = 0x35 // Port 53 low byte
+        System.arraycopy(dnsQuery, 0, socksUdpPacket, 10, dnsQuery.size)
+
+        val elapsedSoFarMs = ((System.nanoTime() - startedNs) / 1_000_000L).toInt()
+        val remainingMs = (timeoutMs - elapsedSoFarMs).coerceAtLeast(800)
+
+        udpSocket = DatagramSocket()
+        udpSocket.soTimeout = remainingMs
+        udpSocket.send(
+          DatagramPacket(
+            socksUdpPacket,
+            socksUdpPacket.size,
+            InetAddress.getByName(effectiveRelayHost),
+            relayPort,
+          )
+        )
+
+        val recvBuf = ByteArray(1500)
+        val recvPacket = DatagramPacket(recvBuf, recvBuf.size)
+        udpSocket.receive(recvPacket)
+        val totalLen = recvPacket.length
+        if (totalLen < 12) return null
+
+        // 4. Strip SOCKS5 UDP header and parse DNS A answer
+        val respAtyp = recvBuf[3].toInt() and 0xFF
+        val dnsOffset =
+          when (respAtyp) {
+            0x01 -> 4 + 4 + 2
+            0x04 -> 4 + 16 + 2
+            0x03 -> {
+              if (totalLen < 6) return null
+              val domainLen = recvBuf[4].toInt() and 0xFF
+              5 + domainLen + 2
+            }
+            else -> return null
+          }
+        if (dnsOffset >= totalLen) return null
+
+        val dnsPayload = recvBuf.copyOfRange(dnsOffset, totalLen)
+        val resolvedIp = parseFirstIpv4FromDnsResponse(dnsPayload, expectedTxId = txId) ?: return null
+        if (!isPublicNonPoisonedIpv4(resolvedIp)) return null
+        ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+      } catch (_: Exception) {
+        null
+      } finally {
+        try { udpSocket?.close() } catch (_: Exception) {}
+        try { tcpControl?.close() } catch (_: Exception) {}
+      }
+    }
+
+    internal fun buildDnsAQueryPacket(domain: String, transactionId: Int): ByteArray {
+      val out = ByteArrayOutputStream(64)
+      // Header (12 bytes): TXID, RD=1 (0x0100), QDCOUNT=1, AN/NS/AR=0
+      out.write((transactionId ushr 8) and 0xFF)
+      out.write(transactionId and 0xFF)
+      out.write(0x01)
+      out.write(0x00)
+      out.write(0x00)
+      out.write(0x01)
+      out.write(0x00)
+      out.write(0x00)
+      out.write(0x00)
+      out.write(0x00)
+      out.write(0x00)
+      out.write(0x00)
+
+      for (label in domain.trim().trimEnd('.').split('.')) {
+        val bytes = label.toByteArray(Charsets.US_ASCII)
+        if (bytes.isEmpty() || bytes.size > 63) continue
+        out.write(bytes.size)
+        out.write(bytes)
+      }
+      out.write(0x00) // Root label
+      out.write(0x00)
+      out.write(0x01) // QTYPE = A
+      out.write(0x00)
+      out.write(0x01) // QCLASS = IN
+      return out.toByteArray()
+    }
+
+    internal fun parseFirstIpv4FromDnsResponse(packet: ByteArray, expectedTxId: Int): String? {
+      if (packet.size < 12) return null
+      val txId = ((packet[0].toInt() and 0xFF) shl 8) or (packet[1].toInt() and 0xFF)
+      if (txId != (expectedTxId and 0xFFFF)) return null
+      val flags = ((packet[2].toInt() and 0xFF) shl 8) or (packet[3].toInt() and 0xFF)
+      val isResponse = (flags and 0x8000) != 0
+      val rcode = flags and 0x000F
+      if (!isResponse || rcode != 0) return null
+
+      val qdCount = ((packet[4].toInt() and 0xFF) shl 8) or (packet[5].toInt() and 0xFF)
+      val anCount = ((packet[6].toInt() and 0xFF) shl 8) or (packet[7].toInt() and 0xFF)
+      if (anCount <= 0) return null
+
+      var offset = 12
+      repeat(qdCount) {
+        offset = skipDnsName(packet, offset)
+        if (offset < 0 || offset + 4 > packet.size) return null
+        offset += 4 // QTYPE + QCLASS
+      }
+
+      repeat(anCount) {
+        offset = skipDnsName(packet, offset)
+        if (offset < 0 || offset + 10 > packet.size) return null
+        val type = ((packet[offset].toInt() and 0xFF) shl 8) or (packet[offset + 1].toInt() and 0xFF)
+        val clazz = ((packet[offset + 2].toInt() and 0xFF) shl 8) or (packet[offset + 3].toInt() and 0xFF)
+        val rdLength = ((packet[offset + 8].toInt() and 0xFF) shl 8) or (packet[offset + 9].toInt() and 0xFF)
+        offset += 10
+        if (offset + rdLength > packet.size) return null
+        if (type == 1 && clazz == 1 && rdLength == 4) {
+          val a = packet[offset].toInt() and 0xFF
+          val b = packet[offset + 1].toInt() and 0xFF
+          val c = packet[offset + 2].toInt() and 0xFF
+          val d = packet[offset + 3].toInt() and 0xFF
+          return "$a.$b.$c.$d"
+        }
+        offset += rdLength
+      }
+      return null
+    }
+
+    private fun skipDnsName(packet: ByteArray, startOffset: Int): Int {
+      var pos = startOffset
+      var steps = 0
+      while (pos < packet.size && steps < 128) {
+        val len = packet[pos].toInt() and 0xFF
+        if (len == 0) return pos + 1
+        if ((len and 0xC0) == 0xC0) {
+          return if (pos + 2 <= packet.size) pos + 2 else -1
+        }
+        if ((len and 0xC0) != 0) return -1
+        pos += 1 + len
+        steps++
+      }
+      return -1
+    }
+
+    internal fun isPublicNonPoisonedIpv4(ip: String): Boolean {
+      val parts = ip.trim().split('.')
+      if (parts.size != 4) return false
+      val a = parts[0].toIntOrNull() ?: return false
+      val b = parts[1].toIntOrNull() ?: return false
+      val c = parts[2].toIntOrNull() ?: return false
+      val d = parts[3].toIntOrNull() ?: return false
+      if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return false
+      return when {
+        a == 0 -> false
+        a == 10 -> false // RFC1918 & Iranian poisoned 10.10.34.x
+        a == 127 -> false // Loopback
+        a == 169 && b == 254 -> false // Link-local
+        a == 172 && b in 16..31 -> false // RFC1918
+        a == 192 && b == 168 -> false // RFC1918
+        a == 100 && b in 64..127 -> false // CGNAT
+        a == 198 && b in 18..19 -> false // RFC2544 / Fake-IP
+        a >= 224 -> false // Multicast / Reserved
+        else -> true
+      }
     }
 
     /**

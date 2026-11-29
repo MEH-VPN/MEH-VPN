@@ -431,7 +431,10 @@ class ExampleRobolectricTest {
     val dnsObj = root.getJSONObject("dns")
     org.junit.Assert.assertFalse(dnsObj.optBoolean("enableParallelQuery", false))
     val dnsServers = dnsObj.getJSONArray("servers")
-    org.junit.Assert.assertEquals("1.1.1.1", dnsServers.getString(0))
+    org.junit.Assert.assertEquals("https://1.1.1.1/dns-query", dnsServers.getString(0))
+    org.junit.Assert.assertEquals("tcp://1.1.1.1", dnsServers.getString(1))
+    org.junit.Assert.assertEquals("https://8.8.8.8/dns-query", dnsServers.getString(2))
+    org.junit.Assert.assertEquals("tcp://8.8.8.8", dnsServers.getString(3))
     val dnsOutbound = outbounds.getJSONObject(3)
     org.junit.Assert.assertEquals("dns-out", dnsOutbound.getString("tag"))
     org.junit.Assert.assertEquals(
