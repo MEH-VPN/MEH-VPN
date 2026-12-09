@@ -230,3 +230,76 @@ MEH is a minimal one-tap V2Ray client for Android (5.0+). It fetches public conf
 - **Build:** JDK 17, Android SDK 36, Gradle 9.3.1 (`gradle assembleDebug`; create `debug.keystore` first, see the Persian section). CI builds and publishes an APK only when a `v*` tag is pushed.
 - **Privacy and security:** nodes are anonymous public servers, TLS certificate validation to nodes is disabled, and Firebase Analytics telemetry is on with no in-app opt-out (anonymous install ID, device model, connect/heartbeat events with server name and latency, error reports).
 - **License:** none specified yet.
+
+<a id="support-me"></a>
+
+## ❤️ حمایت از من
+
+اگه این اپ به دردت خورد، می‌تونی داوطلبانه از من حمایت کنی تا بتونم نگهش دارم و ابزارهای رایگان بیشتری بسازم. همه‌چیز اینجا رایگان می‌مونه، هیچ اجباری نیست. 🙏
+
+<details>
+ <summary><strong>برای دیدن لیست کلیک کنید</strong></summary>
+
+Each address supports its network's native coin and the tokens on that network.
+
+### Crypto
+
+**TON**
+
+```
+UQBF_lHUaChxVW1ALJOXAAxTezTh0wdnDpPPfYeHxghbaHir
+```
+
+**Ethereum & EVM-compatible networks**
+
+Ethereum, BNB Smart Chain, Base, Arbitrum, Optimism, Polygon, Avalanche, Monad, Hyperliquid, Arc, Robinhood
+
+```
+0x07b52D276215E77962F3C994B1C5c5E829D88231
+```
+
+**Solana (SOL)**
+
+```
+DcKQymDJstLBWZjLNrdFibtmGgax4YkJM52pmM2Si42G
+```
+
+**Bitcoin (BTC)**
+
+```
+bc1plw30ju7p042yevgrdrjf27apskfpyczmf2g743u7e53wgurk4xhsjwczk3
+```
+
+**Litecoin (LTC)**
+
+```
+ltc1pq3gp6fsf7v4spph3dkz8jlml0cvw2g4l699qwzvsxkqmh4twm0lqc8yszu
+```
+
+**Bitcoin Cash (BCH)**
+
+```
+qp09n7y2564urmc6ucrf80hvr8gv668gwckp0xxuq7
+```
+
+**Dogecoin (DOGE)**
+
+```
+DBnhm3h44wDZCpMvBHULbwG87iMi2uf7gt
+```
+
+**Tron (TRX)**
+
+```
+TGn5EoNHrLDdG57VvxH99V9HX6iQesbQac
+```
+
+### Bank Card (Iran)
+
+**Reza Shakeri**
+
+```
+6219 8618 0808 5970
+```
+
+</details>
