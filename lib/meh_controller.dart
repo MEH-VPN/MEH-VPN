@@ -74,6 +74,21 @@ const stage2Timeout = Duration(milliseconds: 2500);
 /// switches to the next-fastest by itself — that is the failover.
 const maxGroupServers = 8;
 
+/// Post-connect verification: a real download through the tunnel,
+/// bounded per profile. Only a passing download may show «قطع کن».
+const verifyMaxRuntime = Duration(seconds: 8);
+const verifySettleDelay = Duration(milliseconds: 600);
+
+/// Every connected profile failed real-traffic verification.
+class _VerificationFailedException implements Exception {
+  const _VerificationFailedException();
+}
+
+/// The user (or dispose) cancelled while connecting/verifying.
+class _StaleConnectionException implements Exception {
+  const _StaleConnectionException();
+}
+
 const _cacheKey = 'meh_last_good_servers_v1';
 const _cacheMaxAge = Duration(hours: 48);
 const _prefetchKey = 'meh_prefetched_candidates_v1';
@@ -136,6 +151,16 @@ class MehController extends ChangeNotifier {
 
   bool _userDisconnected = false;
   bool _busy = false;
+
+  /// True while the tunnel is up but real traffic is still being
+  /// verified. Core "connected" events must not flip the UI to
+  /// connected (or trigger failover) until verification passes.
+  bool _verifying = false;
+
+  /// Outbound tag (`meh-0`…) → human name, for group events. Profile
+  /// names ARE the tags (the plugin tags outbounds by profile name),
+  /// which is what makes selectOutbound switching addressable.
+  final Map<String, String> _tagDisplayNames = {};
   int _failoverAttempts = 0;
 
   /// Bumped on disconnect and on every new search so a stale async
@@ -183,6 +208,9 @@ class MehController extends ChangeNotifier {
   }
 
   void _onCoreState(SingBoxConnectionState state) {
+    // During verification the tunnel being "up" proves nothing; the
+    // verification loop owns the phase until real traffic passes.
+    if (_verifying) return;
     switch (state.status) {
       case SingBoxConnectionStatus.connected:
         if (phase != MehPhase.connected) {
@@ -220,8 +248,9 @@ class MehController extends ChangeNotifier {
       if (group.type != 'urltest') continue;
       final selected = group.selected;
       if (selected.isEmpty || selected == 'auto') continue;
-      if (activeServerName != selected) {
-        activeServerName = selected;
+      final display = _tagDisplayNames[selected] ?? selected;
+      if (activeServerName != display) {
+        activeServerName = display;
         notifyListeners();
       }
       for (final item in group.items) {
@@ -291,10 +320,10 @@ class MehController extends ChangeNotifier {
       statusText = 'در حال اتصال به بهترین سرور قبلی…';
       notifyListeners();
       try {
-        await _connectToLinks(cached);
+        final verifiedIndex = await _connectToLinks(cached);
         unawaited(
           _recordHistory([
-            for (final s in cached)
+            for (final s in verifiedFirst(cached, verifiedIndex))
               HistoryEntry(
                 link: s.link,
                 name: s.name,
@@ -307,8 +336,11 @@ class MehController extends ChangeNotifier {
       } on SingBoxPermissionException {
         _permissionDenied();
         return;
+      } on _StaleConnectionException {
+        return;
       } on Object {
-        // Stale cache: fall through to a full search.
+        // Stale cache (including a group that connects but passes no
+        // traffic): fall through to a full search.
       }
     }
     await _searchAndConnect();
@@ -457,20 +489,39 @@ class MehController extends ChangeNotifier {
     statusText = 'در حال اتصال به بهترین سرور…';
     notifyListeners();
     try {
-      await _connectToLinks(chosen);
-      await _saveCache(chosen);
+      final verifiedIndex = await _connectToLinks(chosen);
+      final ordered = verifiedFirst(chosen, verifiedIndex);
+      await _saveCache(ordered);
       final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final historyLinks = <String>{};
       await _recordHistory([
-        for (final r in ranked.take(maxHistoryEntries))
-          HistoryEntry(
-            link: r.candidate.link,
-            name: r.candidate.name,
-            pingMs: r.pingMs,
-            updatedAtMs: nowMs,
-          ),
+        // The traffic-proven server first, then the latency-ranked
+        // rest, de-duplicated by link.
+        for (final s in ordered)
+          if (historyLinks.add(s.link))
+            HistoryEntry(
+              link: s.link,
+              name: s.name,
+              pingMs: s.pingMs,
+              updatedAtMs: nowMs,
+            ),
+        for (final r in ranked)
+          if (historyLinks.add(r.candidate.link))
+            HistoryEntry(
+              link: r.candidate.link,
+              name: r.candidate.name,
+              pingMs: r.pingMs,
+              updatedAtMs: nowMs,
+            ),
       ]);
     } on SingBoxPermissionException {
       _permissionDenied();
+    } on _StaleConnectionException {
+      return;
+    } on _VerificationFailedException {
+      phase = MehPhase.failed;
+      statusText = 'سرورها وصل شدن ولی اینترنت ازشون رد نشد. دوباره تلاش کن';
+      notifyListeners();
     } on Object {
       phase = MehPhase.failed;
       statusText = 'اتصال برقرار نشد. دوباره تلاش کن';
@@ -521,40 +572,130 @@ class MehController extends ChangeNotifier {
     return rankTopByMedian(ranked, samplesByLink: samples);
   }
 
-  Future<void> _connectToLinks(List<_CachedServer> servers) async {
+  /// Connects [servers] as one group and proves real traffic flows.
+  ///
+  /// Routing rules are (re)applied before every connect: proxied
+  /// DoH/DoT DNS (first resolver answers, second is the fallback),
+  /// IPv4 only (broken IPv6 paths black-hole apps instead of falling
+  /// back), and QUIC blocked (UDP/443 black holes make browsers hang;
+  /// rejecting it forces instant TCP fallback). proxyAll + bypassLan
+  /// keep their defaults.
+  ///
+  /// The tunnel coming up is NOT success: each profile, fastest
+  /// first, must pass a real download through the tunnel
+  /// (`testSpeed`). Failing profiles are switched away from instantly
+  /// (`selectOutbound`, no reconnect). Returns the index into
+  /// [servers] of the verified profile. Throws
+  /// [_VerificationFailedException] when no profile passes (tunnel
+  /// disconnected first — never a fake «connected»), and
+  /// [_StaleConnectionException] when the user cancelled meanwhile.
+  Future<int> _connectToLinks(List<_CachedServer> servers) async {
+    final generation = _generation;
+    bool stale() => generation != _generation || _userDisconnected;
+
     final profiles = <SingBoxServerConfig>[];
-    for (var i = 0; i < servers.length; i++) {
-      final outbound = SingBoxShareLink.tryParse(
-        servers[i].link,
-        tag: 'meh-$i',
-      );
+    final kept = <_CachedServer>[];
+    _tagDisplayNames.clear();
+    for (final server in servers) {
+      final tag = 'meh-${profiles.length}';
+      final outbound = SingBoxShareLink.tryParse(server.link, tag: tag);
       if (outbound == null) continue;
+      _tagDisplayNames[tag] = server.name.isEmpty
+          ? displayNameOf(server.link, fallback: outbound.type)
+          : server.name;
+      kept.add(server);
       profiles.add(
         SingBoxServerConfig.fromOutbound(
           outbound.json,
-          id: 'meh-$i',
-          name: servers[i].name.isEmpty
-              ? displayNameOf(servers[i].link, fallback: outbound.type)
-              : servers[i].name,
-          link: servers[i].link,
+          id: tag,
+          // The plugin tags each outbound with the profile NAME, so
+          // the name must be the tag for selectOutbound to address it.
+          name: tag,
+          link: server.link,
         ),
       );
     }
     if (profiles.isEmpty) {
       throw const SingBoxConfigException('No usable server links.');
     }
-    activeServerName = profiles.first.name;
-    activePingMs = servers.first.pingMs;
-    // No selectedId: the selector defaults to the urltest group, which
-    // keeps the fastest living server active and fails over by itself.
-    await _singBox.connectToServers(
-      profiles,
-      timeout: const Duration(seconds: 25),
+
+    await _singBox.saveRoutingRules(
+      const SingBoxRoutingRules(
+        dnsServers: ['https://1.1.1.1/dns-query', 'tls://8.8.8.8'],
+        ipVersion: SingBoxIpVersion.ipv4,
+        blockQuic: true,
+      ),
     );
-    phase = MehPhase.connected;
-    statusText = 'وصل شدی';
+    if (stale()) throw const _StaleConnectionException();
+
+    phase = MehPhase.connecting;
+    statusText = 'در حال اتصال و تست واقعی اینترنت…';
     notifyListeners();
-    unawaited(_refreshActivePing());
+
+    _verifying = true;
+    try {
+      // Pin the selector to the fastest profile first so verification
+      // attempts are deterministic (meh-0, meh-1, …), instead of
+      // whatever the urltest group happens to pick. The verified
+      // profile stays pinned: returning to `auto` could re-select a
+      // profile that just failed real traffic. If the pinned server
+      // later dies, the tunnel-drop re-search finds a fresh group.
+      await _singBox.connectToServers(
+        profiles,
+        selectedId: 'meh-0',
+        timeout: const Duration(seconds: 25),
+      );
+      for (final attempt in verificationAttemptOrder(profiles.length)) {
+        if (stale()) {
+          await _disconnectQuietly();
+          throw const _StaleConnectionException();
+        }
+        if (attempt > 0) {
+          try {
+            await _singBox.selectOutbound(
+              SingBoxConfigBuilder.proxyTag,
+              'meh-$attempt',
+            );
+          } on Object {
+            continue; // Unswitchable profile: try the next one.
+          }
+          await Future<void>.delayed(verifySettleDelay);
+          if (stale()) {
+            await _disconnectQuietly();
+            throw const _StaleConnectionException();
+          }
+        }
+        final result = await _singBox.testSpeed(maxRuntime: verifyMaxRuntime);
+        if (stale()) {
+          await _disconnectQuietly();
+          throw const _StaleConnectionException();
+        }
+        if (isTrafficVerified(
+          success: result.success,
+          downloadSpeedBytesPerSecond: result.downloadSpeed,
+        )) {
+          activeServerName = _tagDisplayNames['meh-$attempt'];
+          activePingMs = result.latency?.inMilliseconds ?? kept[attempt].pingMs;
+          _failoverAttempts = 0;
+          phase = MehPhase.connected;
+          statusText = 'وصل شدی';
+          notifyListeners();
+          return servers.indexOf(kept[attempt]);
+        }
+      }
+      await _disconnectQuietly();
+      throw const _VerificationFailedException();
+    } finally {
+      _verifying = false;
+    }
+  }
+
+  Future<void> _disconnectQuietly() async {
+    try {
+      await _singBox.disconnect();
+    } on Object {
+      // Already down.
+    }
   }
 
   void _permissionDenied() {

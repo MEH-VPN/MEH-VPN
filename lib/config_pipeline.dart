@@ -591,3 +591,31 @@ List<HistoryEntry> mergeHistory(
         });
   return merged.take(maxHistoryEntries).toList();
 }
+
+/// Post-connect traffic verification decision: the tunnel only counts
+/// as working when a real download through it moved bytes. A tunnel
+/// that "connects" but passes no traffic (dead DNS, broken IPv6,
+/// QUIC black hole, fake server) must never be shown as connected.
+bool isTrafficVerified({
+  required bool success,
+  required int downloadSpeedBytesPerSecond,
+}) => success && downloadSpeedBytesPerSecond > 0;
+
+/// Order in which connected profiles are traffic-verified: the
+/// fastest-ranked profile first, then each next one until one passes.
+List<int> verificationAttemptOrder(int profileCount) => [
+  for (var i = 0; i < profileCount; i++) i,
+];
+
+/// [items] reordered so the verified entry leads (it becomes the
+/// first tried next session), the rest keep their relative order.
+List<T> verifiedFirst<T>(List<T> items, int verifiedIndex) {
+  if (verifiedIndex <= 0 || verifiedIndex >= items.length) {
+    return List.of(items);
+  }
+  return [
+    items[verifiedIndex],
+    for (var i = 0; i < items.length; i++)
+      if (i != verifiedIndex) items[i],
+  ];
+}

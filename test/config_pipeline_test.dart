@@ -329,4 +329,37 @@ void funnelTests() {
       expect(c.sourcePriority, -1);
     });
   });
+
+  group('traffic verification', () {
+    test('only a successful download with bytes moved counts', () {
+      expect(
+        isTrafficVerified(success: true, downloadSpeedBytesPerSecond: 1024),
+        isTrue,
+      );
+      expect(
+        isTrafficVerified(success: true, downloadSpeedBytesPerSecond: 0),
+        isFalse,
+      );
+      expect(
+        isTrafficVerified(success: false, downloadSpeedBytesPerSecond: 1024),
+        isFalse,
+      );
+      expect(
+        isTrafficVerified(success: false, downloadSpeedBytesPerSecond: 0),
+        isFalse,
+      );
+    });
+
+    test('attempts walk every profile in ranked order', () {
+      expect(verificationAttemptOrder(8), [0, 1, 2, 3, 4, 5, 6, 7]);
+      expect(verificationAttemptOrder(1), [0]);
+      expect(verificationAttemptOrder(0), isEmpty);
+    });
+
+    test('verified server leads the saved group', () {
+      expect(verifiedFirst(['a', 'b', 'c', 'd'], 2), ['c', 'a', 'b', 'd']);
+      expect(verifiedFirst(['a', 'b'], 0), ['a', 'b']);
+      expect(verifiedFirst(['a', 'b'], 5), ['a', 'b']);
+    });
+  });
 }
