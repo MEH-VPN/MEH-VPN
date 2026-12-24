@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -7,6 +8,7 @@ import 'package:sing_box/sing_box.dart';
 
 import 'config_pipeline.dart';
 import 'platform_support.dart';
+import 'tcp_screen.dart';
 
 /// The only states the one-button UI knows about.
 enum MehPhase {
@@ -55,8 +57,17 @@ const subscriptionSources = <SubscriptionSource>[
   ]),
 ];
 
-/// How many servers get a real through-tunnel latency test per search.
-const maxTestedServers = 60;
+/// Funnel stage 1: at most this many candidates get the cheap TCP
+/// screen (128 concurrent, 1.5s timeout; UDP protocols pass through).
+const maxScreenedServers = 1000;
+const stage1Concurrency = 128;
+const stage1Timeout = Duration(milliseconds: 1500);
+
+/// Funnel stage 2: at most this many survivors (history first) get a
+/// real through-proxy latency test (32 concurrent, 2.5s timeout).
+const maxTestedServers = 100;
+const stage2Concurrency = 32;
+const stage2Timeout = Duration(milliseconds: 2500);
 
 /// How many of the fastest servers are handed to the core. They form a
 /// sing-box `urltest` group, so if the active server dies the core
@@ -65,6 +76,9 @@ const maxGroupServers = 8;
 
 const _cacheKey = 'meh_last_good_servers_v1';
 const _cacheMaxAge = Duration(hours: 48);
+const _prefetchKey = 'meh_prefetched_candidates_v1';
+const _prefetchFreshAge = Duration(minutes: 30);
+const _historyKey = 'meh_history_v1';
 
 class _CachedServer {
   const _CachedServer(this.link, this.name, this.pingMs);
@@ -93,10 +107,12 @@ class _CachedServer {
 
 /// Drives the whole app: one tap in, best server out.
 ///
-/// Flow on tap: try the cached last-good group first (instant), and
-/// only if that fails fetch every subscription, de-duplicate, pick a
-/// diverse sample, latency-test it through the tunnel protocol itself
-/// (HTTP via the proxy, not ICMP), then connect to the fastest group.
+/// Funnel flow: subscriptions are prefetched in the background at app
+/// start; on tap the cached last-good group is tried first (instant),
+/// and only if that fails does the funnel run — de-duplicate by server
+/// endpoint, diverse sample of up to 1000, cheap TCP screen, then a
+/// real through-proxy test of the top 100 (previously-working servers
+/// first), connecting early once a clearly good server is found.
 class MehController extends ChangeNotifier {
   MehController({SingBox? singBox}) : _singBox = singBox ?? SingBox.instance;
 
@@ -104,7 +120,8 @@ class MehController extends ChangeNotifier {
 
   MehPhase phase = MehPhase.disconnected;
 
-  /// Persian status line under the button.
+  /// Persian status line (kept for accessibility/future UI; the
+  /// one-button screen itself shows only «وصل شو/قطع کن»).
   String statusText = 'برای اتصال، دکمه رو بزن';
 
   /// Tested/total while searching, for the progress ring.
@@ -120,15 +137,32 @@ class MehController extends ChangeNotifier {
   bool _userDisconnected = false;
   bool _busy = false;
   int _failoverAttempts = 0;
+
+  /// Bumped on disconnect and on every new search so a stale async
+  /// search can never connect after the user changed their mind.
+  int _generation = 0;
+
   StreamSubscription<SingBoxConnectionState>? _stateSub;
   StreamSubscription<List<SingBoxOutboundGroup>>? _groupsSub;
+
+  /// Prefetched funnel input (already de-duplicated + diverse-capped).
+  List<ServerCandidate>? _prefetched;
+  int _prefetchedAtMs = 0;
+  Future<List<ServerCandidate>>? _fetchInFlight;
 
   bool get isBusy =>
       phase == MehPhase.searching || phase == MehPhase.connecting;
 
   bool get _platformSupported => vpnPlatformSupported;
 
-  /// Starts listening to the core. Safe to call once from the UI.
+  bool get _prefetchFresh =>
+      _prefetched != null &&
+      DateTime.now().millisecondsSinceEpoch - _prefetchedAtMs <
+          _prefetchFreshAge.inMilliseconds;
+
+  /// Starts listening to the core and prefetches subscriptions in the
+  /// background so the first tap does not wait for downloads.
+  /// Safe to call once from the UI; never throws, never blocks.
   void listen() {
     if (!_platformSupported) return;
     _stateSub ??= _singBox.watchConnectionState().listen(_onCoreState);
@@ -137,10 +171,12 @@ class MehController extends ChangeNotifier {
       phase = MehPhase.connected;
       statusText = 'وصل شدی';
     }
+    unawaited(_prefetch());
   }
 
   @override
   void dispose() {
+    _generation++;
     _stateSub?.cancel();
     _groupsSub?.cancel();
     super.dispose();
@@ -218,6 +254,7 @@ class MehController extends ChangeNotifier {
     if (_busy) return;
     if (phase == MehPhase.connected) {
       _userDisconnected = true;
+      _generation++;
       phase = MehPhase.disconnected;
       statusText = 'برای اتصال، دکمه رو بزن';
       activeServerName = null;
@@ -255,6 +292,17 @@ class MehController extends ChangeNotifier {
       notifyListeners();
       try {
         await _connectToLinks(cached);
+        unawaited(
+          _recordHistory([
+            for (final s in cached)
+              HistoryEntry(
+                link: s.link,
+                name: s.name,
+                pingMs: s.pingMs,
+                updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+              ),
+          ]),
+        );
         return;
       } on SingBoxPermissionException {
         _permissionDenied();
@@ -277,13 +325,17 @@ class MehController extends ChangeNotifier {
   }
 
   Future<void> _searchAndConnect() async {
+    final generation = ++_generation;
+    bool stale() => generation != _generation || _userDisconnected;
+
     phase = MehPhase.searching;
     statusText = 'در حال دریافت سرورها…';
     testedCount = 0;
     testTotal = 0;
     notifyListeners();
 
-    final candidates = await _fetchAllCandidates();
+    final candidates = await _candidatesForSearch();
+    if (stale()) return;
     if (candidates.isEmpty) {
       phase = MehPhase.failed;
       statusText = 'سروری پیدا نشد؛ اینترنتت رو چک کن و دوباره بزن';
@@ -291,14 +343,36 @@ class MehController extends ChangeNotifier {
       return;
     }
 
-    final sample = selectDiverse(dedupe(candidates), cap: maxTestedServers);
+    final history = await _loadHistory();
+    if (stale()) return;
+
+    // Stage 1: cheap TCP screen of up to 1000 diverse candidates.
+    statusText = 'در حال بررسی سریع سرورها…';
+    notifyListeners();
+    final screened = await screenCandidates(
+      candidates,
+      concurrency: stage1Concurrency,
+      timeout: stage1Timeout,
+    );
+    if (stale()) return;
+
+    // Stage 2 order: history first, then screen survivors.
+    final ordered = orderForStage2(
+      screened: screened,
+      history: [
+        for (var i = 0; i < history.length; i++) history[i].toCandidate(i),
+      ],
+    );
+
+    // Build core profiles, backfilling past links the core rejects so
+    // the real-test budget is spent on testable servers.
     final profiles = <SingBoxServerConfig>[];
     final byId = <String, ServerCandidate>{};
-    for (var i = 0; i < sample.length; i++) {
-      final candidate = sample[i];
-      final outbound = SingBoxShareLink.tryParse(candidate.link, tag: 'meh-$i');
+    for (final candidate in ordered) {
+      if (profiles.length >= maxTestedServers) break;
+      final id = 'meh-${profiles.length}';
+      final outbound = SingBoxShareLink.tryParse(candidate.link, tag: id);
       if (outbound == null) continue;
-      final id = 'meh-$i';
       byId[id] = candidate;
       profiles.add(
         SingBoxServerConfig.fromOutbound(
@@ -321,13 +395,15 @@ class MehController extends ChangeNotifier {
     notifyListeners();
 
     final results = <LatencyResult>[];
+    var earlyConnect = false;
     try {
       await for (final result in _singBox.pingServers(
         profiles,
         method: SingBoxPingMethod.proxyHead,
-        concurrency: 16,
-        timeout: const Duration(seconds: 4),
+        concurrency: stage2Concurrency,
+        timeout: stage2Timeout,
       )) {
+        if (stale()) return;
         testedCount++;
         final candidate = byId[result.serverId];
         if (candidate != null) {
@@ -340,18 +416,30 @@ class MehController extends ChangeNotifier {
           );
         }
         notifyListeners();
-        // Good enough, fast enough: do not make the user wait for the
-        // long tail of slow servers.
+        // Clearly good server found: connect now instead of making
+        // the user wait for the remaining tests. (Continuing the
+        // tests after connecting is not possible with this plugin:
+        // while the tunnel is up it can only proxy-test servers that
+        // are members of the running group, so a background switch
+        // would require dropping the user's connection to re-test.
+        // The urltest group still refines among the connected top 8.)
         final best = rankByLatency(results).firstOrNull;
-        if (testedCount >= 30 && best != null && best.pingMs! <= 200) {
+        if (shouldEarlyConnect(tested: testedCount, bestMs: best?.pingMs)) {
+          earlyConnect = true;
           break;
         }
       }
     } on Object {
       // Partial results are still usable.
     }
+    if (stale()) return;
 
-    final ranked = rankByLatency(results);
+    var ranked = rankByLatency(results);
+    if (!earlyConnect && ranked.length >= 2) {
+      ranked = await _qualityRankTop5(ranked, profiles, byId);
+      if (stale()) return;
+    }
+
     final chosen = ranked.isNotEmpty
         ? [
             for (final r in ranked.take(maxGroupServers))
@@ -361,7 +449,7 @@ class MehController extends ChangeNotifier {
         // be filtered): still try connecting — the core's urltest
         // group makes the final call.
         : [
-            for (final c in sample.take(maxGroupServers))
+            for (final c in ordered.take(maxGroupServers))
               _CachedServer(c.link, c.name, null),
           ];
 
@@ -371,6 +459,16 @@ class MehController extends ChangeNotifier {
     try {
       await _connectToLinks(chosen);
       await _saveCache(chosen);
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      await _recordHistory([
+        for (final r in ranked.take(maxHistoryEntries))
+          HistoryEntry(
+            link: r.candidate.link,
+            name: r.candidate.name,
+            pingMs: r.pingMs,
+            updatedAtMs: nowMs,
+          ),
+      ]);
     } on SingBoxPermissionException {
       _permissionDenied();
     } on Object {
@@ -378,6 +476,49 @@ class MehController extends ChangeNotifier {
       statusText = 'اتصال برقرار نشد. دوباره تلاش کن';
       notifyListeners();
     }
+  }
+
+  /// Two extra ping rounds on the top 5, ranked by median latency.
+  ///
+  /// The plugin's real speed test (`testSpeed`) only measures through
+  /// an already-connected tunnel (or the direct connection), so a
+  /// per-server download test before connecting is not available;
+  /// median-of-3 latency is the honest stability check instead.
+  Future<List<LatencyResult>> _qualityRankTop5(
+    List<LatencyResult> ranked,
+    List<SingBoxServerConfig> profiles,
+    Map<String, ServerCandidate> byId,
+  ) async {
+    final top = ranked.take(5).toList();
+    final topLinks = {for (final r in top) r.candidate.link};
+    final topProfiles = [
+      for (final profile in profiles)
+        if (profile.link != null && topLinks.contains(profile.link)) profile,
+    ];
+    if (topProfiles.length < 2) return ranked;
+
+    final samples = <String, List<int>>{
+      for (final r in top)
+        if (r.pingMs != null) r.candidate.link: [r.pingMs!],
+    };
+    for (var round = 0; round < 2; round++) {
+      try {
+        await for (final result in _singBox.pingServers(
+          topProfiles,
+          method: SingBoxPingMethod.proxyHead,
+          concurrency: topProfiles.length,
+          timeout: const Duration(seconds: 2),
+        )) {
+          final candidate = byId[result.serverId];
+          if (candidate != null && result.success) {
+            samples.putIfAbsent(candidate.link, () => []).add(result.ping);
+          }
+        }
+      } on Object {
+        // Keep whatever samples we have; ranking still works.
+      }
+    }
+    return rankTopByMedian(ranked, samplesByLink: samples);
   }
 
   Future<void> _connectToLinks(List<_CachedServer> servers) async {
@@ -422,18 +563,58 @@ class MehController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<List<ServerCandidate>> _fetchAllCandidates() async {
-    final perSource = await Future.wait([
-      for (final source in subscriptionSources) _fetchSource(source),
-    ]);
-    return [for (final list in perSource) ...list];
+  // --- Prefetch -------------------------------------------------------
+
+  /// Background prefetch at app start. Never throws, never blocks UI.
+  Future<void> _prefetch() async {
+    try {
+      if (_prefetchFresh) return;
+      final stored = await _loadPrefetch();
+      if (stored != null && _prefetchFresh) return;
+      await _fetchAndStoreCandidates();
+    } on Object {
+      // Prefetch is an optimisation; the tap path fetches anyway.
+    }
+  }
+
+  /// Funnel input for a search: fresh prefetch when available, else a
+  /// live fetch, else the stale prefetch as a last resort.
+  Future<List<ServerCandidate>> _candidatesForSearch() async {
+    if (_prefetchFresh) return _prefetched!;
+    await _loadPrefetch();
+    if (_prefetchFresh) return _prefetched!;
+    final fetched = await _fetchAndStoreCandidates();
+    if (fetched.isNotEmpty) return fetched;
+    return _prefetched ?? const [];
+  }
+
+  /// Fetches every source in parallel (sharing one in-flight fetch
+  /// between prefetch and a tap), reduces to the funnel input, and
+  /// caches it in memory + SharedPreferences.
+  Future<List<ServerCandidate>> _fetchAndStoreCandidates() {
+    return _fetchInFlight ??= () async {
+      try {
+        final perSource = await Future.wait([
+          for (final source in subscriptionSources) _fetchSource(source),
+        ]);
+        final all = [for (final list in perSource) ...list];
+        if (all.isEmpty) return const <ServerCandidate>[];
+        final funnelInput = selectDiverse(dedupe(all), cap: maxScreenedServers);
+        _prefetched = funnelInput;
+        _prefetchedAtMs = DateTime.now().millisecondsSinceEpoch;
+        unawaited(_savePrefetch(funnelInput));
+        return funnelInput;
+      } finally {
+        _fetchInFlight = null;
+      }
+    }();
   }
 
   Future<List<ServerCandidate>> _fetchSource(SubscriptionSource source) async {
     for (final url in source.urls) {
       try {
         final response = await http
-            .get(Uri.parse(url), headers: const {'User-Agent': 'MehVPN/2.0'})
+            .get(Uri.parse(url), headers: const {'User-Agent': 'MehVPN/2.1'})
             .timeout(const Duration(seconds: 15));
         if (response.statusCode != 200 || response.body.isEmpty) continue;
         final candidates = extractCandidates(
@@ -447,6 +628,108 @@ class MehController extends ChangeNotifier {
     }
     return const [];
   }
+
+  Future<List<ServerCandidate>?> _loadPrefetch() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefetchKey);
+      if (raw == null) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final savedAt = (decoded['savedAt'] as num?)?.toInt() ?? 0;
+      final entries = decoded['candidates'];
+      if (entries is! List || entries.isEmpty) return null;
+      final candidates = <ServerCandidate>[];
+      for (final entry in entries) {
+        if (entry is! Map) continue;
+        final link = entry['link'];
+        if (link is! String || link.isEmpty) continue;
+        final scheme = link.contains('://')
+            ? link.substring(0, link.indexOf('://')).toLowerCase()
+            : '';
+        candidates.add(
+          ServerCandidate(
+            link: link,
+            protocol: scheme,
+            name: displayNameOf(link, fallback: scheme),
+            sourcePriority: (entry['priority'] as num?)?.toInt() ?? 9,
+            order: (entry['order'] as num?)?.toInt() ?? candidates.length,
+          ),
+        );
+      }
+      if (candidates.isEmpty) return null;
+      // Keep the fresher copy if a fetch already landed.
+      if (savedAt >= _prefetchedAtMs) {
+        _prefetched = candidates;
+        _prefetchedAtMs = savedAt;
+      }
+      return candidates;
+    } on Object {
+      return null;
+    }
+  }
+
+  Future<void> _savePrefetch(List<ServerCandidate> candidates) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _prefetchKey,
+        jsonEncode({
+          'savedAt': _prefetchedAtMs,
+          'candidates': [
+            for (final c in candidates)
+              {'link': c.link, 'priority': c.sourcePriority, 'order': c.order},
+          ],
+        }),
+      );
+    } on Object {
+      // Cache is an optimisation, never a requirement.
+    }
+  }
+
+  // --- History --------------------------------------------------------
+
+  Future<List<HistoryEntry>> _loadHistory() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_historyKey);
+      if (raw == null) return const [];
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      final entries = [
+        for (final entry in decoded) ?HistoryEntry.fromJson(entry),
+      ];
+      // Prune stale entries on read.
+      return mergeHistory(
+        entries,
+        const [],
+        nowMs: DateTime.now().millisecondsSinceEpoch,
+      );
+    } on Object {
+      return const [];
+    }
+  }
+
+  Future<void> _recordHistory(List<HistoryEntry> fresh) async {
+    if (fresh.isEmpty) return;
+    try {
+      final existing = await _loadHistory();
+      final merged = mergeHistory(
+        existing,
+        fresh,
+        nowMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _historyKey,
+        jsonEncode([for (final e in merged) e.toJson()]),
+      );
+    } on Object {
+      // History is an optimisation, never a requirement.
+    }
+  }
+
+  // --- Last-good cache --------------------------------------------------
 
   Future<List<_CachedServer>> _loadCache() async {
     try {

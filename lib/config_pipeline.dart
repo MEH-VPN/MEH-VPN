@@ -132,22 +132,139 @@ String? _tryBase64Decode(String text) {
   }
 }
 
-/// Identity of a link for de-duplication: everything except the
-/// `#name` fragment, so the same server reposted under another name
-/// is only tested once.
-String dedupeKey(String link) {
-  final hash = link.indexOf('#');
-  final core = hash >= 0 ? link.substring(0, hash) : link;
-  return core.trim().toLowerCase();
+/// Server endpoint (`host:port`) parsed from a share link, when possible.
+///
+/// This is the funnel's identity: public lists repost the same physical
+/// server under many names, UUIDs and even protocols, and testing each
+/// copy wastes the budget that could test a different server.
+class Endpoint {
+  const Endpoint(this.host, this.port);
+
+  final String host;
+  final int port;
+
+  String get key => '$host:$port';
+
+  @override
+  String toString() => key;
 }
 
-/// Removes duplicate servers, keeping the copy from the most trusted
-/// source (then the earliest occurrence).
+const _defaultPorts = <String, int>{
+  'vless': 443,
+  'trojan': 443,
+  'hysteria2': 443,
+  'hy2': 443,
+  'hysteria': 443,
+  'tuic': 443,
+  'anytls': 443,
+  'ss': 8388,
+  'socks': 1080,
+  'socks5': 1080,
+  'wireguard': 51820,
+  'wg': 51820,
+};
+
+/// Parses the endpoint of a share [link]; `null` when unparseable.
+///
+/// Handles URI-style links (`vless://uuid@host:port?…`), VMess
+/// (base64 JSON with `add`/`port`), Shadowsocks in both SIP002
+/// (`ss://base64@host:port`) and legacy (`ss://base64(method:pass@host:port)`)
+/// shapes, and IPv6 literals.
+Endpoint? endpointOf(String link) {
+  final schemeEnd = link.indexOf('://');
+  if (schemeEnd <= 0) return null;
+  final scheme = link.substring(0, schemeEnd).toLowerCase();
+  if (scheme == 'vmess') return _vmessEndpoint(link.substring(schemeEnd + 3));
+  if (scheme == 'ss') {
+    // Legacy shape has no '@': the whole authority is base64, which
+    // Uri would otherwise mistake for a hostname.
+    final authority = link
+        .substring(schemeEnd + 3)
+        .split(RegExp(r'[/?#]'))
+        .first;
+    if (!authority.contains('@')) {
+      return _legacySsEndpoint(link.substring(schemeEnd + 3));
+    }
+  }
+  final uri = Uri.tryParse(link);
+  if (uri != null && uri.host.isNotEmpty) {
+    return _endpoint(uri.host, uri.hasPort ? uri.port : _defaultPorts[scheme]);
+  }
+  return null;
+}
+
+Endpoint? _endpoint(String host, int? port) {
+  var normalized = host.trim().toLowerCase();
+  if (normalized.endsWith('.')) {
+    normalized = normalized.substring(0, normalized.length - 1);
+  }
+  if (normalized.isEmpty || port == null || port <= 0 || port > 65535) {
+    return null;
+  }
+  return Endpoint(normalized, port);
+}
+
+Endpoint? _vmessEndpoint(String payload) {
+  var body = payload.split('#').first.split('?').first.trim();
+  try {
+    body = body.replaceAll('-', '+').replaceAll('_', '/');
+    while (body.length % 4 != 0) {
+      body += '=';
+    }
+    final decoded = jsonDecode(utf8.decode(base64.decode(body)));
+    if (decoded is! Map) return null;
+    final host = decoded['add'];
+    final port = decoded['port'];
+    if (host is! String) return null;
+    return _endpoint(host, port is num ? port.toInt() : int.tryParse('$port'));
+  } on Object {
+    return null;
+  }
+}
+
+Endpoint? _legacySsEndpoint(String payload) {
+  var body = payload.split('#').first.split('?').first.trim();
+  try {
+    body = body.replaceAll('-', '+').replaceAll('_', '/');
+    while (body.length % 4 != 0) {
+      body += '=';
+    }
+    final decoded = utf8.decode(base64.decode(body));
+    final at = decoded.lastIndexOf('@');
+    if (at < 0) return null;
+    final hostPort = decoded.substring(at + 1);
+    final colon = hostPort.lastIndexOf(':');
+    if (colon <= 0) return null;
+    var host = hostPort.substring(0, colon);
+    if (host.startsWith('[') && host.endsWith(']')) {
+      host = host.substring(1, host.length - 1);
+    }
+    return _endpoint(host, int.tryParse(hostPort.substring(colon + 1)));
+  } on Object {
+    return null;
+  }
+}
+
+/// Identity of a link for de-duplication: its server endpoint when
+/// parseable, otherwise the whole link minus the `#name` fragment.
+String dedupeKey(String link) {
+  final endpoint = endpointOf(link);
+  if (endpoint != null) return 'ep:${endpoint.key}';
+  final hash = link.indexOf('#');
+  final core = hash >= 0 ? link.substring(0, hash) : link;
+  return 'link:${core.trim().toLowerCase()}';
+}
+
+/// Removes duplicate servers (same endpoint), keeping the copy from
+/// the most trusted source, then the most preferred protocol.
 List<ServerCandidate> dedupe(List<ServerCandidate> candidates) {
   final sorted = [...candidates]
     ..sort((a, b) {
       final bySource = a.sourcePriority.compareTo(b.sourcePriority);
-      return bySource != 0 ? bySource : a.order.compareTo(b.order);
+      if (bySource != 0) return bySource;
+      final byProtocol = _protocolRank(a.protocol)
+          .compareTo(_protocolRank(b.protocol));
+      return byProtocol != 0 ? byProtocol : a.order.compareTo(b.order);
     });
   final seen = <String>{};
   return [
@@ -261,4 +378,216 @@ String? flagOf(String name) {
     }
   }
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// Funnel: cheap TCP screen (stage 1) -> real proxy test (stage 2).
+// ---------------------------------------------------------------------------
+
+/// Protocols that run over UDP: a TCP connect says nothing about them,
+/// so stage 1 must never eliminate them.
+const udpProtocols = <String>{
+  'hysteria2',
+  'hy2',
+  'hysteria',
+  'tuic',
+  'wireguard',
+  'wg',
+};
+
+bool isUdpProtocol(String protocol) => udpProtocols.contains(protocol);
+
+enum ScreenStatus {
+  /// TCP connect succeeded; [ScreenResult.latencyMs] is set.
+  alive,
+
+  /// TCP connect failed or timed out.
+  dead,
+
+  /// Not screened (UDP protocol, unparseable endpoint, or web): the
+  /// candidate passes through with neutral priority.
+  skipped,
+}
+
+class ScreenResult {
+  const ScreenResult(this.candidate, this.status, [this.latencyMs]);
+
+  final ServerCandidate candidate;
+  final ScreenStatus status;
+  final int? latencyMs;
+}
+
+/// Orders stage-2 candidates for the real proxy test, best first:
+///
+/// 1. [history] servers that worked before (they skip the queue),
+/// 2. stage-1 survivors by TCP latency, with UDP pass-throughs merged
+///    in at the median survivor latency (neutral: neither first nor
+///    last just for being UDP),
+/// 3. stage-1 failures, only to fill unused slots — a TCP failure can
+///    be a false negative (DPI reset), and the real test is the judge.
+///
+/// Duplicates (by endpoint/link) across history and screened are kept
+/// once, history copy first. The full ordered list is returned (not
+/// capped) so the caller can backfill slots whose links the core
+/// rejects; the caller caps how many it actually tests.
+List<ServerCandidate> orderForStage2({
+  required List<ScreenResult> screened,
+  List<ServerCandidate> history = const [],
+}) {
+  final alive = screened.where((r) => r.status == ScreenStatus.alive).toList()
+    ..sort(
+      (a, b) => (a.latencyMs ?? 1 << 30).compareTo(b.latencyMs ?? 1 << 30),
+    );
+  final skipped =
+      screened.where((r) => r.status == ScreenStatus.skipped).toList()
+        ..sort((a, b) => _byTrustThenProtocol(a.candidate, b.candidate));
+  final dead = screened.where((r) => r.status == ScreenStatus.dead).toList()
+    ..sort((a, b) => _byTrustThenProtocol(a.candidate, b.candidate));
+
+  final neutralMs = alive.isEmpty
+      ? 500
+      : alive[alive.length ~/ 2].latencyMs ?? 500;
+  final merged = <ServerCandidate>[];
+  var i = 0, j = 0;
+  while (i < alive.length || j < skipped.length) {
+    final takeAlive =
+        j >= skipped.length ||
+        (i < alive.length && (alive[i].latencyMs ?? 1 << 30) <= neutralMs);
+    merged.add(takeAlive ? alive[i++].candidate : skipped[j++].candidate);
+  }
+
+  final seen = <String>{};
+  return [
+    for (final candidate in [
+      ...history,
+      ...merged,
+      for (final r in dead) r.candidate,
+    ])
+      if (seen.add(dedupeKey(candidate.link))) candidate,
+  ];
+}
+
+/// Early-connect rule: after at least [minTested] real tests, a best
+/// latency at or below [goodEnoughMs] is not worth making the user
+/// wait for the remaining tests.
+bool shouldEarlyConnect({
+  required int tested,
+  required int? bestMs,
+  int minTested = 30,
+  int goodEnoughMs = 250,
+}) => tested >= minTested && bestMs != null && bestMs <= goodEnoughMs;
+
+/// Median of [samples] (successful pings), or null when empty.
+int? medianMs(List<int> samples) {
+  if (samples.isEmpty) return null;
+  final sorted = [...samples]..sort();
+  final mid = sorted.length ~/ 2;
+  return sorted.length.isOdd
+      ? sorted[mid]
+      : ((sorted[mid - 1] + sorted[mid]) / 2).round();
+}
+
+/// Re-ranks the top of [ranked] by median latency across repeated
+/// ping rounds (stability), keeping the rest in latency order.
+///
+/// [samplesByLink] holds every successful ping per candidate link,
+/// including the first round. Candidates with no samples keep their
+/// relative order after sampled ones. Used because the plugin's speed
+/// test only measures through an already-connected tunnel, so a real
+/// per-server download test before connecting is not available.
+List<LatencyResult> rankTopByMedian(
+  List<LatencyResult> ranked, {
+  required Map<String, List<int>> samplesByLink,
+  int top = 5,
+}) {
+  if (ranked.length < 2) return ranked;
+  final head = ranked.take(top).toList();
+  final tail = ranked.skip(top).toList();
+  int medianOf(LatencyResult r) =>
+      medianMs(samplesByLink[r.candidate.link] ?? const []) ?? 1 << 30;
+  head.sort((a, b) {
+    final byMedian = medianOf(a).compareTo(medianOf(b));
+    if (byMedian != 0) return byMedian;
+    return (a.pingMs ?? 1 << 30).compareTo(b.pingMs ?? 1 << 30);
+  });
+  return [...head, ...tail];
+}
+
+/// One previously-working server, remembered across sessions.
+class HistoryEntry {
+  const HistoryEntry({
+    required this.link,
+    required this.name,
+    required this.pingMs,
+    required this.updatedAtMs,
+  });
+
+  final String link;
+  final String name;
+  final int? pingMs;
+  final int updatedAtMs;
+
+  Map<String, dynamic> toJson() => {
+    'link': link,
+    'name': name,
+    'pingMs': pingMs,
+    'updatedAtMs': updatedAtMs,
+  };
+
+  static HistoryEntry? fromJson(Object? json) {
+    if (json is! Map) return null;
+    final link = json['link'];
+    if (link is! String || link.isEmpty) return null;
+    return HistoryEntry(
+      link: link,
+      name: json['name'] as String? ?? '',
+      pingMs: (json['pingMs'] as num?)?.toInt(),
+      updatedAtMs: (json['updatedAtMs'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  ServerCandidate toCandidate(int order) {
+    final scheme = link.contains('://')
+        ? link.substring(0, link.indexOf('://')).toLowerCase()
+        : '';
+    return ServerCandidate(
+      link: link,
+      protocol: scheme,
+      name: name.isEmpty ? displayNameOf(link, fallback: scheme) : name,
+      // History outranks every subscription source.
+      sourcePriority: -1,
+      order: order,
+    );
+  }
+}
+
+const maxHistoryEntries = 20;
+const historyMaxAge = Duration(days: 7);
+
+/// Merges [fresh] results into [existing] history: newest copy of a
+/// server wins, stale entries (older than [historyMaxAge]) drop out,
+/// order is most-recently-proven first, capped at [maxHistoryEntries].
+List<HistoryEntry> mergeHistory(
+  List<HistoryEntry> existing,
+  List<HistoryEntry> fresh, {
+  required int nowMs,
+}) {
+  final byKey = <String, HistoryEntry>{};
+  for (final entry in [...existing, ...fresh]) {
+    final key = dedupeKey(entry.link);
+    final current = byKey[key];
+    if (current == null || entry.updatedAtMs >= current.updatedAtMs) {
+      byKey[key] = entry;
+    }
+  }
+  final merged =
+      byKey.values
+          .where((e) => nowMs - e.updatedAtMs <= historyMaxAge.inMilliseconds)
+          .toList()
+        ..sort((a, b) {
+          final byTime = b.updatedAtMs.compareTo(a.updatedAtMs);
+          if (byTime != 0) return byTime;
+          return (a.pingMs ?? 1 << 30).compareTo(b.pingMs ?? 1 << 30);
+        });
+  return merged.take(maxHistoryEntries).toList();
 }
