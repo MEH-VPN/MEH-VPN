@@ -1,7 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:sing_box/sing_box.dart';
 
-import 'config_pipeline.dart' show flagOf;
 import 'meh_controller.dart';
 import 'platform_support.dart';
 
@@ -91,24 +90,8 @@ class _MehHomePageState extends State<MehHomePage> {
                 final connected = phase == MehPhase.connected;
                 final busy = _controller.isBusy;
                 return Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    const SizedBox(height: 48),
-                    const Text(
-                      'مه',
-                      style: TextStyle(
-                        fontSize: 44,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'یک دکمه، بهترین سرور',
-                      style: TextStyle(
-                        fontSize: 15,
-                        color: Colors.white.withValues(alpha: 0.6),
-                      ),
-                    ),
-                    const Spacer(),
                     _PowerButton(
                       connected: connected,
                       busy: busy,
@@ -131,31 +114,6 @@ class _MehHomePageState extends State<MehHomePage> {
                         fontWeight: FontWeight.w700,
                       ),
                     ),
-                    const SizedBox(height: 10),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 32),
-                      child: Text(
-                        _detailLine(),
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 14,
-                          height: 1.6,
-                          color: Colors.white.withValues(alpha: 0.65),
-                        ),
-                      ),
-                    ),
-                    const Spacer(),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-                      child: Text(
-                        'سرورها عمومی‌ان؛ برای کارهای بانکی و حساس ازش استفاده نکن',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Colors.white.withValues(alpha: 0.4),
-                        ),
-                      ),
-                    ),
                   ],
                 );
               },
@@ -164,26 +122,6 @@ class _MehHomePageState extends State<MehHomePage> {
         ),
       ),
     );
-  }
-
-  String _detailLine() {
-    final controller = _controller;
-    if (controller.phase == MehPhase.connected) {
-      final name = controller.activeServerName;
-      final flag = name == null ? null : flagOf(name);
-      final ping = controller.activePingMs;
-      final parts = <String>[
-        ?flag,
-        if (name != null && name.isNotEmpty) name,
-        if (ping != null) 'پینگ $ping میلی‌ثانیه',
-      ];
-      return parts.isEmpty ? controller.statusText : parts.join('  •  ');
-    }
-    if (controller.phase == MehPhase.searching && controller.testTotal > 0) {
-      return '${controller.statusText}\n'
-          '${controller.testedCount} از ${controller.testTotal} سرور تست شد';
-    }
-    return controller.statusText;
   }
 }
 
