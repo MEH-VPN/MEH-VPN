@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   replace-and-build:
@@ -45,10 +46,16 @@ jobs:
           flutter create --platforms=android,ios,macos,windows,linux,web \
             --org com.meh --project-name meh_vpn .
 
-      - name: Delete old code and commit the replacement
+      # main is branch-protected (required check "Build and test"),
+      # so the replacement lands through a pull request, not a direct
+      # push. CI runs on the PR head, where the tree is complete.
+      - name: Delete old code and open replacement PR
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b flutter-rewrite
           git rm -r --quiet --ignore-unmatch \
             app public gradle cloudflare-worker docs \
             build.gradle.kts settings.gradle.kts gradle.properties \
@@ -57,7 +64,11 @@ jobs:
           git add -A
           git status --short
           git commit -m "feat: replace Meh with Flutter rewrite v2.0.0, delete old code"
-          git push origin main
+          git push -f origin flutter-rewrite
+          gh pr create --base main --head flutter-rewrite \
+            --title "Replace Meh with Flutter rewrite v2.0.0 (delete old code)" \
+            --body "One-button Flutter Meh, built from scratch. Deletes the old native Android code. Approved by Reza." \
+            || echo "PR already exists"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
