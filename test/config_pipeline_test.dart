@@ -89,6 +89,40 @@ void main() {
       expect(selected.where((c) => c.protocol == 'hysteria2'), hasLength(5));
     });
 
+    test('roughly half the pool is trusted sources, half community', () {
+      final many = <ServerCandidate>[
+        for (var i = 0; i < 400; i++)
+          candidate(
+            'vless://u@trusted$i.example.com:443#t$i',
+            source: i.isEven ? 0 : 1,
+            order: i,
+          ),
+        for (var i = 0; i < 400; i++)
+          candidate(
+            'vless://u@mhcfp$i.example.com:443#m$i',
+            source: 2,
+            order: i,
+          ),
+      ];
+      final selected = selectDiverse(many, cap: 100);
+      expect(selected, hasLength(100));
+      expect(selected.where((c) => c.sourcePriority <= 1), hasLength(50));
+      expect(selected.where((c) => c.sourcePriority > 1), hasLength(50));
+    });
+
+    test('community fills the pool when trusted sources are few', () {
+      final many = <ServerCandidate>[
+        for (var i = 0; i < 10; i++)
+          candidate('vless://u@t$i.example.com:443#t$i', source: 0, order: i),
+        for (var i = 0; i < 400; i++)
+          candidate('vless://u@m$i.example.com:443#m$i', source: 2, order: i),
+      ];
+      final selected = selectDiverse(many, cap: 100);
+      expect(selected, hasLength(100));
+      expect(selected.where((c) => c.sourcePriority <= 1), hasLength(10));
+      expect(selected.where((c) => c.sourcePriority > 1), hasLength(90));
+    });
+
     test('returns everything when under the cap, trusted source first', () {
       final selected = selectDiverse([
         candidate('ss://x@a.example.com:8388#A', source: 2),
@@ -319,6 +353,47 @@ void funnelTests() {
       expect(many.first.link, contains('h0.example.com'));
     });
 
+    test('faster history servers sort first; old JSON still parses', () {
+      const now = 100 * 24 * 3600 * 1000;
+      final merged = mergeHistory(const [], [
+        HistoryEntry(
+          link: 'vless://u@slow.example.com:443#Slow',
+          name: 'Slow',
+          pingMs: 100,
+          updatedAtMs: now,
+          downloadSpeedBps: 60000,
+        ),
+        HistoryEntry(
+          link: 'vless://u@fast.example.com:443#Fast',
+          name: 'Fast',
+          pingMs: 300,
+          updatedAtMs: now - 1000,
+          downloadSpeedBps: 900000,
+        ),
+        HistoryEntry(
+          link: 'vless://u@unknown.example.com:443#Unknown',
+          name: 'Unknown',
+          pingMs: 50,
+          updatedAtMs: now,
+        ),
+      ], nowMs: now);
+      expect(merged.map((e) => e.name), ['Fast', 'Slow', 'Unknown']);
+
+      // Pre-v2.2 stored JSON has no downloadSpeedBps field.
+      final legacy = HistoryEntry.fromJson({
+        'link': 'vless://u@a.example.com:443#A',
+        'name': 'A',
+        'pingMs': 120,
+        'updatedAtMs': now,
+      });
+      expect(legacy, isNotNull);
+      expect(legacy!.downloadSpeedBps, isNull);
+      expect(
+        HistoryEntry.fromJson(merged.first.toJson())!.downloadSpeedBps,
+        900000,
+      );
+    });
+
     test('history entry becomes a top-priority candidate', () {
       final c = entry(
         'hysteria2://p@a.example.com:443#Hy',
@@ -354,6 +429,77 @@ void funnelTests() {
       expect(verificationAttemptOrder(8), [0, 1, 2, 3, 4, 5, 6, 7]);
       expect(verificationAttemptOrder(1), [0]);
       expect(verificationAttemptOrder(0), isEmpty);
+    });
+
+    test('speed verdict: accept fast immediately, else keep testing', () {
+      // 1.5 Mbps = 187500 B/s.
+      expect(
+        speedVerdict(
+          measuredBps: [10000, speedAcceptBps],
+          totalProfiles: 8,
+          secondRoundAvailable: true,
+        ),
+        SpeedVerdict.acceptNow,
+      );
+      expect(
+        speedVerdict(
+          measuredBps: [10000, 0],
+          totalProfiles: 8,
+          secondRoundAvailable: true,
+        ),
+        SpeedVerdict.keepTesting,
+      );
+    });
+
+    test('speed verdict: whole group below minimum tries round two', () {
+      final slow = List.filled(8, 30000); // 240 kbps each
+      expect(
+        speedVerdict(
+          measuredBps: slow,
+          totalProfiles: 8,
+          secondRoundAvailable: true,
+        ),
+        SpeedVerdict.secondRound,
+      );
+      // No round left: settle for the fastest that moved bytes.
+      expect(
+        speedVerdict(
+          measuredBps: slow,
+          totalProfiles: 8,
+          secondRoundAvailable: false,
+        ),
+        SpeedVerdict.acceptBest,
+      );
+    });
+
+    test('speed verdict: at/above minimum accepts best, dead fails', () {
+      final usable = [10000, speedMinimumBps, 20000];
+      expect(
+        speedVerdict(
+          measuredBps: usable,
+          totalProfiles: 3,
+          secondRoundAvailable: true,
+        ),
+        SpeedVerdict.acceptBest,
+      );
+      expect(
+        speedVerdict(
+          measuredBps: const [0, 0, 0],
+          totalProfiles: 3,
+          secondRoundAvailable: true,
+        ),
+        SpeedVerdict.secondRound,
+      );
+      expect(
+        speedVerdict(
+          measuredBps: const [0, 0, 0],
+          totalProfiles: 3,
+          secondRoundAvailable: false,
+        ),
+        SpeedVerdict.fail,
+      );
+      expect(fastestSpeedIndex([0, 500, 900, 900]), 2);
+      expect(fastestSpeedIndex([0, 0]), isNull);
     });
 
     test('verified server leads the saved group', () {

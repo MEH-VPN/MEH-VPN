@@ -273,14 +273,55 @@ List<ServerCandidate> dedupe(List<ServerCandidate> candidates) {
   ];
 }
 
-/// Picks at most [cap] candidates to latency-test, round-robin across
-/// protocols so one flooded protocol (thousands of `ss://` links in
-/// some lists) cannot crowd out the rest. Within a protocol, trusted
-/// sources come first.
+/// Picks at most [cap] candidates for the stage-1 screen.
+///
+/// Source weighting: roughly half the pool comes from the trusted
+/// sources (Reza's own collector + PSG, priority <= 1) and half from
+/// the huge community list (mhcfp, priority >= 2), so thousands of
+/// mhcfp links cannot drown the smaller, better-curated lists. When
+/// one side cannot fill its half, the other side fills the rest.
+/// Within each side, selection round-robins across protocols so one
+/// flooded protocol (thousands of `ss://` links in some lists) cannot
+/// crowd out the rest; within a protocol, trusted sources come first.
 List<ServerCandidate> selectDiverse(
   List<ServerCandidate> candidates, {
   int cap = 60,
 }) {
+  if (candidates.length <= cap) {
+    return [...candidates]..sort(_byTrustThenProtocol);
+  }
+  final trusted = [
+    for (final c in candidates)
+      if (c.sourcePriority <= 1) c,
+  ];
+  final community = [
+    for (final c in candidates)
+      if (c.sourcePriority > 1) c,
+  ];
+  final trustedCap = cap ~/ 2;
+  var selectedTrusted = _selectByProtocol(trusted, trustedCap);
+  var selectedCommunity = _selectByProtocol(community, cap - trustedCap);
+  // Fill whichever half came up short from the other side's leftovers.
+  if (selectedTrusted.length < trustedCap) {
+    selectedCommunity = _selectByProtocol(
+      community,
+      cap - selectedTrusted.length,
+    );
+  } else if (selectedCommunity.length < cap - trustedCap) {
+    selectedTrusted = _selectByProtocol(
+      trusted,
+      cap - selectedCommunity.length,
+    );
+  }
+  return [...selectedTrusted, ...selectedCommunity];
+}
+
+/// Protocol round-robin selection of at most [cap] from [candidates].
+List<ServerCandidate> _selectByProtocol(
+  List<ServerCandidate> candidates,
+  int cap,
+) {
+  if (cap <= 0) return const [];
   if (candidates.length <= cap) {
     return [...candidates]..sort(_byTrustThenProtocol);
   }
@@ -520,6 +561,7 @@ class HistoryEntry {
     required this.name,
     required this.pingMs,
     required this.updatedAtMs,
+    this.downloadSpeedBps,
   });
 
   final String link;
@@ -527,11 +569,17 @@ class HistoryEntry {
   final int? pingMs;
   final int updatedAtMs;
 
+  /// Measured download speed through the tunnel (bytes/sec) from the
+  /// post-connect speed test; null for entries stored before v2.2 or
+  /// never speed-tested. Faster history servers are tried first.
+  final int? downloadSpeedBps;
+
   Map<String, dynamic> toJson() => {
     'link': link,
     'name': name,
     'pingMs': pingMs,
     'updatedAtMs': updatedAtMs,
+    'downloadSpeedBps': downloadSpeedBps,
   };
 
   static HistoryEntry? fromJson(Object? json) {
@@ -543,6 +591,8 @@ class HistoryEntry {
       name: json['name'] as String? ?? '',
       pingMs: (json['pingMs'] as num?)?.toInt(),
       updatedAtMs: (json['updatedAtMs'] as num?)?.toInt() ?? 0,
+      // Absent in pre-v2.2 stored history: stays null.
+      downloadSpeedBps: (json['downloadSpeedBps'] as num?)?.toInt(),
     );
   }
 
@@ -566,7 +616,8 @@ const historyMaxAge = Duration(days: 7);
 
 /// Merges [fresh] results into [existing] history: newest copy of a
 /// server wins, stale entries (older than [historyMaxAge]) drop out,
-/// order is most-recently-proven first, capped at [maxHistoryEntries].
+/// order is fastest measured download first (unknown speed last),
+/// then most-recently-proven, capped at [maxHistoryEntries].
 List<HistoryEntry> mergeHistory(
   List<HistoryEntry> existing,
   List<HistoryEntry> fresh, {
@@ -585,6 +636,10 @@ List<HistoryEntry> mergeHistory(
           .where((e) => nowMs - e.updatedAtMs <= historyMaxAge.inMilliseconds)
           .toList()
         ..sort((a, b) {
+          final bySpeed = (b.downloadSpeedBps ?? 0).compareTo(
+            a.downloadSpeedBps ?? 0,
+          );
+          if (bySpeed != 0) return bySpeed;
           final byTime = b.updatedAtMs.compareTo(a.updatedAtMs);
           if (byTime != 0) return byTime;
           return (a.pingMs ?? 1 << 30).compareTo(b.pingMs ?? 1 << 30);
@@ -618,4 +673,74 @@ List<T> verifiedFirst<T>(List<T> items, int verifiedIndex) {
     for (var i = 0; i < items.length; i++)
       if (i != verifiedIndex) items[i],
   ];
+}
+
+// ---------------------------------------------------------------------------
+// Speed-based final selection.
+//
+// Ping alone picks overloaded servers: a 100ms ping says nothing about
+// throughput. The final pick is therefore made by real download speed
+// through the tunnel (bytes/sec, as the core reports it).
+// ---------------------------------------------------------------------------
+
+/// Accept a server immediately at or above this download speed
+/// (1.5 Mbps): good enough that testing the rest is wasted time.
+const speedAcceptBps = 187500;
+
+/// Below this download speed (400 kbps) a group counts as too slow:
+/// if another candidate round exists, it gets tried before settling.
+const speedMinimumBps = 50000;
+
+enum SpeedVerdict {
+  /// A measured server is fast enough: stop testing, use it.
+  acceptNow,
+
+  /// Not all profiles measured yet and none fast enough so far.
+  keepTesting,
+
+  /// Whole group measured, best is below the minimum (or dead), and
+  /// another candidate round is available: try it.
+  secondRound,
+
+  /// Whole group measured; settle for the fastest one that moved
+  /// bytes, even if below the minimum (no better round exists).
+  acceptBest,
+
+  /// Nothing moved any bytes and no round is left: fail honestly.
+  fail,
+}
+
+/// Index of the fastest positive speed in [speedsBps] (attempt order),
+/// or null when every measurement is zero/failed.
+int? fastestSpeedIndex(List<int> speedsBps) {
+  int? best;
+  for (var i = 0; i < speedsBps.length; i++) {
+    if (speedsBps[i] > 0 && (best == null || speedsBps[i] > speedsBps[best])) {
+      best = i;
+    }
+  }
+  return best;
+}
+
+/// Decides what to do given the speeds measured so far (bytes/sec, in
+/// attempt order; 0 = failed/dead) out of [totalProfiles] in the group.
+SpeedVerdict speedVerdict({
+  required List<int> measuredBps,
+  required int totalProfiles,
+  required bool secondRoundAvailable,
+}) {
+  if (measuredBps.any((bps) => bps >= speedAcceptBps)) {
+    return SpeedVerdict.acceptNow;
+  }
+  if (measuredBps.length < totalProfiles) return SpeedVerdict.keepTesting;
+  final bestIndex = fastestSpeedIndex(measuredBps);
+  if (bestIndex == null) {
+    return secondRoundAvailable ? SpeedVerdict.secondRound : SpeedVerdict.fail;
+  }
+  if (measuredBps[bestIndex] >= speedMinimumBps) {
+    return SpeedVerdict.acceptBest;
+  }
+  return secondRoundAvailable
+      ? SpeedVerdict.secondRound
+      : SpeedVerdict.acceptBest;
 }

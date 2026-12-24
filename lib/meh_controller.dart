@@ -58,30 +58,70 @@ const subscriptionSources = <SubscriptionSource>[
 ];
 
 /// Funnel stage 1: at most this many candidates get the cheap TCP
-/// screen (128 concurrent, 1.5s timeout; UDP protocols pass through).
-const maxScreenedServers = 1000;
+/// screen (128 concurrent, 1.2s timeout; UDP protocols pass through).
+/// Roughly half the pool is Reza's own source + PSG, half mhcfp.
+const maxScreenedServers = 600;
 const stage1Concurrency = 128;
-const stage1Timeout = Duration(milliseconds: 1500);
+const stage1Timeout = Duration(milliseconds: 1200);
 
 /// Funnel stage 2: at most this many survivors (history first) get a
-/// real through-proxy latency test (32 concurrent, 2.5s timeout).
-const maxTestedServers = 100;
+/// real through-proxy latency test (32 concurrent, 2s timeout).
+const maxTestedServers = 60;
 const stage2Concurrency = 32;
-const stage2Timeout = Duration(milliseconds: 2500);
+const stage2Timeout = Duration(milliseconds: 2000);
 
 /// How many of the fastest servers are handed to the core. They form a
 /// sing-box `urltest` group, so if the active server dies the core
 /// switches to the next-fastest by itself — that is the failover.
 const maxGroupServers = 8;
 
-/// Post-connect verification: a real download through the tunnel,
-/// bounded per profile. Only a passing download may show «قطع کن».
-const verifyMaxRuntime = Duration(seconds: 8);
+/// Post-connect speed selection: a real download through the tunnel,
+/// bounded per profile. A server at/above 1.5 Mbps is accepted at
+/// once; otherwise the whole group is measured and the fastest wins.
+/// Only a server that actually moved bytes may show «قطع کن».
+const verifyMaxRuntime = Duration(seconds: 6);
 const verifySettleDelay = Duration(milliseconds: 600);
 
 /// Every connected profile failed real-traffic verification.
 class _VerificationFailedException implements Exception {
   const _VerificationFailedException();
+}
+
+/// One measured download speed for one connected profile.
+class _SpeedSample {
+  const _SpeedSample(this.server, this.speedBps, this.latencyMs);
+
+  final _CachedServer server;
+
+  /// Bytes/sec; 0 means the download failed / moved nothing.
+  final int speedBps;
+  final int? latencyMs;
+}
+
+/// Result of a speed-selected connection.
+class _ConnectOutcome {
+  const _ConnectOutcome(this.server, this.speedBps, this.samples);
+
+  /// The profile left selected (fastest / fast-enough).
+  final _CachedServer server;
+  final int speedBps;
+
+  /// Every profile measured, in attempt order.
+  final List<_SpeedSample> samples;
+}
+
+/// The whole group measured below the usable minimum (or dead) and
+/// another candidate round exists. Carries the measurements so the
+/// caller can keep the overall fastest across rounds.
+class _SlowGroupException implements Exception {
+  const _SlowGroupException(this.samples);
+
+  final List<_SpeedSample> samples;
+
+  _SpeedSample? get best {
+    final index = fastestSpeedIndex([for (final s in samples) s.speedBps]);
+    return index == null ? null : samples[index];
+  }
 }
 
 /// The user (or dispose) cancelled while connecting/verifying.
@@ -96,16 +136,20 @@ const _prefetchFreshAge = Duration(minutes: 30);
 const _historyKey = 'meh_history_v1';
 
 class _CachedServer {
-  const _CachedServer(this.link, this.name, this.pingMs);
+  const _CachedServer(this.link, this.name, this.pingMs, [this.speedBps]);
 
   final String link;
   final String name;
   final int? pingMs;
 
+  /// Last measured download speed (bytes/sec), when known.
+  final int? speedBps;
+
   Map<String, dynamic> toJson() => {
     'link': link,
     'name': name,
     'pingMs': pingMs,
+    'speedBps': speedBps,
   };
 
   static _CachedServer? fromJson(Object? json) {
@@ -116,6 +160,8 @@ class _CachedServer {
       link,
       json['name'] as String? ?? '',
       (json['pingMs'] as num?)?.toInt(),
+      // Absent in pre-v2.2 cache: stays null.
+      (json['speedBps'] as num?)?.toInt(),
     );
   }
 }
@@ -126,7 +172,7 @@ class _CachedServer {
 /// start; on tap the cached last-good group is tried first (instant),
 /// and only if that fails does the funnel run — de-duplicate by server
 /// endpoint, diverse sample of up to 1000, cheap TCP screen, then a
-/// real through-proxy test of the top 100 (previously-working servers
+/// real through-proxy test of the top 60 (previously-working servers
 /// first), connecting early once a clearly good server is found.
 class MehController extends ChangeNotifier {
   MehController({SingBox? singBox}) : _singBox = singBox ?? SingBox.instance;
@@ -320,27 +366,26 @@ class MehController extends ChangeNotifier {
       statusText = 'در حال اتصال به بهترین سرور قبلی…';
       notifyListeners();
       try {
-        final verifiedIndex = await _connectToLinks(cached);
-        unawaited(
-          _recordHistory([
-            for (final s in verifiedFirst(cached, verifiedIndex))
-              HistoryEntry(
-                link: s.link,
-                name: s.name,
-                pingMs: s.pingMs,
-                updatedAtMs: DateTime.now().millisecondsSinceEpoch,
-              ),
-          ]),
+        // secondRoundAvailable: a cached group that is dead or below
+        // the usable minimum falls through to a full search instead
+        // of settling for a server Google won't open through.
+        final outcome = await _connectToLinks(
+          cached,
+          secondRoundAvailable: true,
         );
+        unawaited(_saveCache(_groupWithSpeeds(cached, outcome)));
+        unawaited(_recordSpeedHistory(outcome.samples));
         return;
       } on SingBoxPermissionException {
         _permissionDenied();
         return;
       } on _StaleConnectionException {
         return;
+      } on _SlowGroupException catch (e) {
+        unawaited(_recordSpeedHistory(e.samples));
+        // Too slow / dead cache: full search below.
       } on Object {
-        // Stale cache (including a group that connects but passes no
-        // traffic): fall through to a full search.
+        // Stale cache: fall through to a full search.
       }
     }
     await _searchAndConnect();
@@ -378,7 +423,7 @@ class MehController extends ChangeNotifier {
     final history = await _loadHistory();
     if (stale()) return;
 
-    // Stage 1: cheap TCP screen of up to 1000 diverse candidates.
+    // Stage 1: cheap TCP screen of up to 600 diverse candidates.
     statusText = 'در حال بررسی سریع سرورها…';
     notifyListeners();
     final screened = await screenCandidates(
@@ -427,7 +472,6 @@ class MehController extends ChangeNotifier {
     notifyListeners();
 
     final results = <LatencyResult>[];
-    var earlyConnect = false;
     try {
       await for (final result in _singBox.pingServers(
         profiles,
@@ -457,7 +501,6 @@ class MehController extends ChangeNotifier {
         // The urltest group still refines among the connected top 8.)
         final best = rankByLatency(results).firstOrNull;
         if (shouldEarlyConnect(tested: testedCount, bestMs: best?.pingMs)) {
-          earlyConnect = true;
           break;
         }
       }
@@ -466,54 +509,70 @@ class MehController extends ChangeNotifier {
     }
     if (stale()) return;
 
-    var ranked = rankByLatency(results);
-    if (!earlyConnect && ranked.length >= 2) {
-      ranked = await _qualityRankTop5(ranked, profiles, byId);
-      if (stale()) return;
-    }
+    final ranked = rankByLatency(results);
+    // No median-ping re-ranking: final selection is by measured
+    // download speed, which is what the user actually feels.
 
-    final chosen = ranked.isNotEmpty
+    // Two speed-selection rounds: ranked 1-8, then 9-16 only if the
+    // first group is dead or below the usable minimum speed.
+    final pool = ranked.isNotEmpty
         ? [
-            for (final r in ranked.take(maxGroupServers))
+            for (final r in ranked)
               _CachedServer(r.candidate.link, r.candidate.name, r.pingMs),
           ]
         // Nobody answered the HTTP probe (the probe target itself may
-        // be filtered): still try connecting — the core's urltest
-        // group makes the final call.
+        // be filtered): still try connecting — the speed test through
+        // the tunnel is the final judge.
         : [
-            for (final c in ordered.take(maxGroupServers))
+            for (final c in ordered.take(maxGroupServers * 2))
               _CachedServer(c.link, c.name, null),
           ];
+    final round1 = pool.take(maxGroupServers).toList();
+    final round2 = pool.skip(maxGroupServers).take(maxGroupServers).toList();
 
     phase = MehPhase.connecting;
-    statusText = 'در حال اتصال به بهترین سرور…';
+    statusText = 'در حال اتصال به سریع‌ترین سرور…';
     notifyListeners();
     try {
-      final verifiedIndex = await _connectToLinks(chosen);
-      final ordered = verifiedFirst(chosen, verifiedIndex);
-      await _saveCache(ordered);
-      final nowMs = DateTime.now().millisecondsSinceEpoch;
-      final historyLinks = <String>{};
-      await _recordHistory([
-        // The traffic-proven server first, then the latency-ranked
-        // rest, de-duplicated by link.
-        for (final s in ordered)
-          if (historyLinks.add(s.link))
-            HistoryEntry(
-              link: s.link,
-              name: s.name,
-              pingMs: s.pingMs,
-              updatedAtMs: nowMs,
-            ),
-        for (final r in ranked)
-          if (historyLinks.add(r.candidate.link))
-            HistoryEntry(
-              link: r.candidate.link,
-              name: r.candidate.name,
-              pingMs: r.pingMs,
-              updatedAtMs: nowMs,
-            ),
-      ]);
+      final outcome = await _connectToLinks(
+        round1,
+        secondRoundAvailable: round2.isNotEmpty,
+      );
+      await _saveCache(_groupWithSpeeds(round1, outcome));
+      await _recordSpeedHistory(outcome.samples);
+    } on _SlowGroupException catch (slow1) {
+      // Round 1 too slow/dead: speed-test round 2 as a new group and
+      // keep the overall fastest across both rounds.
+      try {
+        final outcome2 = await _connectToLinks(round2);
+        final best1 = slow1.best;
+        if (best1 != null && best1.speedBps > outcome2.speedBps) {
+          // Round 1's best was faster after all: reconnect pinned to
+          // it (already speed-proven, no re-test needed).
+          final outcome = await _connectToLinks(
+            round1,
+            pinnedServer: best1.server,
+            pinnedSpeedBps: best1.speedBps,
+          );
+          await _saveCache(_groupWithSpeeds(round1, outcome, slow1.samples));
+          await _recordSpeedHistory([...slow1.samples, ...outcome2.samples]);
+        } else {
+          await _saveCache(_groupWithSpeeds(round2, outcome2));
+          await _recordSpeedHistory([...slow1.samples, ...outcome2.samples]);
+        }
+      } on _VerificationFailedException {
+        final best1 = slow1.best;
+        if (best1 == null) rethrow;
+        // Round 2 all dead but round 1 had a slow-but-working server:
+        // slow internet beats no internet.
+        final outcome = await _connectToLinks(
+          round1,
+          pinnedServer: best1.server,
+          pinnedSpeedBps: best1.speedBps,
+        );
+        await _saveCache(_groupWithSpeeds(round1, outcome, slow1.samples));
+        await _recordSpeedHistory(slow1.samples);
+      }
     } on SingBoxPermissionException {
       _permissionDenied();
     } on _StaleConnectionException {
@@ -529,67 +588,81 @@ class MehController extends ChangeNotifier {
     }
   }
 
-  /// Two extra ping rounds on the top 5, ranked by median latency.
-  ///
-  /// The plugin's real speed test (`testSpeed`) only measures through
-  /// an already-connected tunnel (or the direct connection), so a
-  /// per-server download test before connecting is not available;
-  /// median-of-3 latency is the honest stability check instead.
-  Future<List<LatencyResult>> _qualityRankTop5(
-    List<LatencyResult> ranked,
-    List<SingBoxServerConfig> profiles,
-    Map<String, ServerCandidate> byId,
-  ) async {
-    final top = ranked.take(5).toList();
-    final topLinks = {for (final r in top) r.candidate.link};
-    final topProfiles = [
-      for (final profile in profiles)
-        if (profile.link != null && topLinks.contains(profile.link)) profile,
-    ];
-    if (topProfiles.length < 2) return ranked;
-
-    final samples = <String, List<int>>{
-      for (final r in top)
-        if (r.pingMs != null) r.candidate.link: [r.pingMs!],
+  /// [group] reordered fastest-first with measured speeds attached,
+  /// ready to cache for the instant path.
+  List<_CachedServer> _groupWithSpeeds(
+    List<_CachedServer> group,
+    _ConnectOutcome outcome, [
+    List<_SpeedSample> extraSamples = const [],
+  ]) {
+    final speedByLink = {
+      for (final sample in [...extraSamples, ...outcome.samples])
+        if (sample.speedBps > 0) sample.server.link: sample.speedBps,
     };
-    for (var round = 0; round < 2; round++) {
-      try {
-        await for (final result in _singBox.pingServers(
-          topProfiles,
-          method: SingBoxPingMethod.proxyHead,
-          concurrency: topProfiles.length,
-          timeout: const Duration(seconds: 2),
-        )) {
-          final candidate = byId[result.serverId];
-          if (candidate != null && result.success) {
-            samples.putIfAbsent(candidate.link, () => []).add(result.ping);
-          }
-        }
-      } on Object {
-        // Keep whatever samples we have; ranking still works.
-      }
-    }
-    return rankTopByMedian(ranked, samplesByLink: samples);
+    final withSpeeds = [
+      for (final server in group)
+        _CachedServer(
+          server.link,
+          server.name,
+          server.pingMs,
+          speedByLink[server.link] ?? server.speedBps,
+        ),
+    ];
+    final winnerIndex = withSpeeds.indexWhere(
+      (server) => server.link == outcome.server.link,
+    );
+    return verifiedFirst(withSpeeds, winnerIndex);
   }
 
-  /// Connects [servers] as one group and proves real traffic flows.
+  /// Records every speed-proven server into history with its measured
+  /// download speed, so faster servers are tried first next time.
+  Future<void> _recordSpeedHistory(List<_SpeedSample> samples) {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    return _recordHistory([
+      for (final sample in samples)
+        if (sample.speedBps > 0)
+          HistoryEntry(
+            link: sample.server.link,
+            name: sample.server.name,
+            pingMs: sample.latencyMs ?? sample.server.pingMs,
+            updatedAtMs: nowMs,
+            downloadSpeedBps: sample.speedBps,
+          ),
+    ]);
+  }
+
+  /// Connects [servers] as one group and speed-selects the winner.
   ///
-  /// Routing rules are (re)applied before every connect: proxied
-  /// DoH/DoT DNS (first resolver answers, second is the fallback),
-  /// IPv4 only (broken IPv6 paths black-hole apps instead of falling
-  /// back), and QUIC blocked (UDP/443 black holes make browsers hang;
-  /// rejecting it forces instant TCP fallback). proxyAll + bypassLan
-  /// keep their defaults.
+  /// Routing rules are (re)applied before every connect: plain UDP
+  /// DNS through the proxy first (8.8.8.8, then 1.1.1.1 — DoH/DoT
+  /// turned out blocked through some public servers, which left
+  /// Google unopenable), DoH as third fallback, IPv4 only (broken
+  /// IPv6 paths black-hole apps instead of falling back), and QUIC
+  /// blocked (UDP/443 black holes make browsers hang; rejecting it
+  /// forces instant TCP fallback). proxyAll + bypassLan keep defaults.
   ///
-  /// The tunnel coming up is NOT success: each profile, fastest
-  /// first, must pass a real download through the tunnel
-  /// (`testSpeed`). Failing profiles are switched away from instantly
-  /// (`selectOutbound`, no reconnect). Returns the index into
-  /// [servers] of the verified profile. Throws
-  /// [_VerificationFailedException] when no profile passes (tunnel
-  /// disconnected first — never a fake «connected»), and
-  /// [_StaleConnectionException] when the user cancelled meanwhile.
-  Future<int> _connectToLinks(List<_CachedServer> servers) async {
+  /// The tunnel coming up is NOT success, and neither is a low ping:
+  /// profiles are speed-tested in ranked order with a real download
+  /// through the tunnel (`testSpeed`). The first at/above 1.5 Mbps is
+  /// accepted immediately (the main connect-time saver); otherwise
+  /// the whole group is measured and the fastest wins. If the best
+  /// is below 400 kbps (or dead) and [secondRoundAvailable], throws
+  /// [_SlowGroupException] with the measurements so the caller can
+  /// try the next candidate round and keep the overall fastest.
+  /// Only when nothing moved bytes and no round is left does it throw
+  /// [_VerificationFailedException] (tunnel disconnected first —
+  /// never a fake «connected»). [_StaleConnectionException] when the
+  /// user cancelled meanwhile.
+  ///
+  /// With [pinnedServer] set, connects pinned to that already
+  /// speed-proven server without re-testing (used to return to round
+  /// 1's best after round 2 measured slower/dead).
+  Future<_ConnectOutcome> _connectToLinks(
+    List<_CachedServer> servers, {
+    bool secondRoundAvailable = false,
+    _CachedServer? pinnedServer,
+    int pinnedSpeedBps = 0,
+  }) async {
     final generation = _generation;
     bool stale() => generation != _generation || _userDisconnected;
 
@@ -618,10 +691,17 @@ class MehController extends ChangeNotifier {
     if (profiles.isEmpty) {
       throw const SingBoxConfigException('No usable server links.');
     }
+    final pinnedIndex = pinnedServer == null
+        ? -1
+        : kept.indexWhere((server) => server.link == pinnedServer.link);
 
     await _singBox.saveRoutingRules(
       const SingBoxRoutingRules(
-        dnsServers: ['https://1.1.1.1/dns-query', 'tls://8.8.8.8'],
+        dnsServers: [
+          'udp://8.8.8.8',
+          'udp://1.1.1.1',
+          'https://1.1.1.1/dns-query',
+        ],
         ipVersion: SingBoxIpVersion.ipv4,
         blockQuic: true,
       ),
@@ -629,35 +709,48 @@ class MehController extends ChangeNotifier {
     if (stale()) throw const _StaleConnectionException();
 
     phase = MehPhase.connecting;
-    statusText = 'در حال اتصال و تست واقعی اینترنت…';
+    statusText = 'در حال اتصال و تست سرعت سرورها…';
     notifyListeners();
 
     _verifying = true;
     try {
-      // Pin the selector to the fastest profile first so verification
-      // attempts are deterministic (meh-0, meh-1, …), instead of
-      // whatever the urltest group happens to pick. The verified
-      // profile stays pinned: returning to `auto` could re-select a
-      // profile that just failed real traffic. If the pinned server
-      // later dies, the tunnel-drop re-search finds a fresh group.
+      // Pin the selector first so speed attempts are deterministic
+      // (meh-0, meh-1, …), instead of whatever the urltest group
+      // happens to pick. The winner stays pinned: returning to
+      // `auto` could re-select a profile that just measured dead.
+      // If the pinned server later dies, the tunnel-drop re-search
+      // finds a fresh group.
       await _singBox.connectToServers(
         profiles,
-        selectedId: 'meh-0',
+        selectedId: 'meh-${pinnedIndex >= 0 ? pinnedIndex : 0}',
         timeout: const Duration(seconds: 25),
       );
+      if (stale()) {
+        await _disconnectQuietly();
+        throw const _StaleConnectionException();
+      }
+      if (pinnedIndex >= 0) {
+        _markConnected(pinnedIndex, kept, null);
+        return _ConnectOutcome(kept[pinnedIndex], pinnedSpeedBps, const []);
+      }
+
+      final samples = <_SpeedSample>[];
+      var selected = 0;
       for (final attempt in verificationAttemptOrder(profiles.length)) {
         if (stale()) {
           await _disconnectQuietly();
           throw const _StaleConnectionException();
         }
-        if (attempt > 0) {
+        if (attempt != selected) {
           try {
             await _singBox.selectOutbound(
               SingBoxConfigBuilder.proxyTag,
               'meh-$attempt',
             );
+            selected = attempt;
           } on Object {
-            continue; // Unswitchable profile: try the next one.
+            samples.add(_SpeedSample(kept[attempt], 0, null));
+            continue; // Unswitchable profile counts as dead.
           }
           await Future<void>.delayed(verifySettleDelay);
           if (stale()) {
@@ -670,24 +763,68 @@ class MehController extends ChangeNotifier {
           await _disconnectQuietly();
           throw const _StaleConnectionException();
         }
-        if (isTrafficVerified(
-          success: result.success,
-          downloadSpeedBytesPerSecond: result.downloadSpeed,
-        )) {
-          activeServerName = _tagDisplayNames['meh-$attempt'];
-          activePingMs = result.latency?.inMilliseconds ?? kept[attempt].pingMs;
-          _failoverAttempts = 0;
-          phase = MehPhase.connected;
-          statusText = 'وصل شدی';
-          notifyListeners();
-          return servers.indexOf(kept[attempt]);
+        final speedBps = result.success ? result.downloadSpeed : 0;
+        samples.add(
+          _SpeedSample(kept[attempt], speedBps, result.latency?.inMilliseconds),
+        );
+        final verdict = speedVerdict(
+          measuredBps: [for (final sample in samples) sample.speedBps],
+          totalProfiles: profiles.length,
+          secondRoundAvailable: secondRoundAvailable,
+        );
+        if (verdict == SpeedVerdict.acceptNow) {
+          _markConnected(attempt, kept, result.latency?.inMilliseconds);
+          return _ConnectOutcome(kept[attempt], speedBps, samples);
         }
       }
-      await _disconnectQuietly();
-      throw const _VerificationFailedException();
+
+      // Whole group measured, none fast enough to accept early.
+      final verdict = speedVerdict(
+        measuredBps: [for (final sample in samples) sample.speedBps],
+        totalProfiles: profiles.length,
+        secondRoundAvailable: secondRoundAvailable,
+      );
+      if (verdict == SpeedVerdict.secondRound) {
+        await _disconnectQuietly();
+        throw _SlowGroupException(samples);
+      }
+      final bestIndex = fastestSpeedIndex([
+        for (final sample in samples) sample.speedBps,
+      ]);
+      if (verdict == SpeedVerdict.fail || bestIndex == null) {
+        await _disconnectQuietly();
+        throw const _VerificationFailedException();
+      }
+      // acceptBest: switch to the fastest measured profile.
+      if (bestIndex != selected) {
+        await _singBox.selectOutbound(
+          SingBoxConfigBuilder.proxyTag,
+          'meh-$bestIndex',
+        );
+        await Future<void>.delayed(verifySettleDelay);
+        if (stale()) {
+          await _disconnectQuietly();
+          throw const _StaleConnectionException();
+        }
+      }
+      _markConnected(bestIndex, kept, samples[bestIndex].latencyMs);
+      return _ConnectOutcome(
+        kept[bestIndex],
+        samples[bestIndex].speedBps,
+        samples,
+      );
     } finally {
       _verifying = false;
     }
+  }
+
+  void _markConnected(int index, List<_CachedServer> kept, int? latencyMs) {
+    activeServerName = _tagDisplayNames['meh-$index'];
+    activePingMs = latencyMs ?? kept[index].pingMs;
+    _failoverAttempts = 0;
+    phase = MehPhase.connected;
+    statusText = 'وصل شدی';
+    notifyListeners();
   }
 
   Future<void> _disconnectQuietly() async {
@@ -755,7 +892,7 @@ class MehController extends ChangeNotifier {
     for (final url in source.urls) {
       try {
         final response = await http
-            .get(Uri.parse(url), headers: const {'User-Agent': 'MehVPN/2.1'})
+            .get(Uri.parse(url), headers: const {'User-Agent': 'MehVPN/2.2'})
             .timeout(const Duration(seconds: 15));
         if (response.statusCode != 200 || response.body.isEmpty) continue;
         final candidates = extractCandidates(
